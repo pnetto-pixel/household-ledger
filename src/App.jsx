@@ -1,5 +1,6 @@
 import { features as F } from "../lib/features.js";
 import {BankReview} from "./BankReview.jsx";
+import {settingsClient} from "./settings.js";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -882,6 +883,8 @@ function LedgerApp({warning}) {
   const [hideValues, setHideValues] = useState(
     () => localStorage.getItem("household_hide") === "1"
   );
+  const [settingErrors,setSettingErrors]=useState({});
+  const settingsRequest=useMemo(()=>settingsClient((path,e)=>setSettingErrors(current=>({...current,[path]:e}))),[]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -1441,7 +1444,7 @@ function LedgerApp({warning}) {
   // ---- Account map load / save ---------------------------------------------
   const loadAccountMap = useCallback(async () => {
     try {
-      const res = await fetch("/api/account-map", {
+      const res = await settingsRequest("/api/account-map", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1456,7 +1459,7 @@ function LedgerApp({warning}) {
   const saveAccountMap = useCallback(async (next) => {
     setAccountMap(next);
     try {
-      await fetch("/api/account-map", {
+      await settingsRequest("/api/account-map", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ map: next }),
@@ -1475,7 +1478,7 @@ function LedgerApp({warning}) {
 
   const loadAccountAliases = useCallback(async () => {
     try {
-      const res = await fetch("/api/account-aliases", {
+      const res = await settingsRequest("/api/account-aliases", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1501,7 +1504,7 @@ function LedgerApp({warning}) {
     (nextAliasesObj) => {
       applyAliasConfig(nextAliasesObj);
       setAccountAliases(currentAliasConfig());
-      fetch("/api/account-aliases", {
+      settingsRequest("/api/account-aliases", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ aliases: nextAliasesObj }),
@@ -1534,7 +1537,7 @@ function LedgerApp({warning}) {
 
   const loadDismissedSuggestions = useCallback(async () => {
     try {
-      const res = await fetch("/api/dismissed-suggestions", {
+      const res = await settingsRequest("/api/dismissed-suggestions", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1555,7 +1558,7 @@ function LedgerApp({warning}) {
     setDismissedSuggestions((prev) => {
       if (prev.includes(key)) return prev;
       const next = [...prev, key];
-      fetch("/api/dismissed-suggestions", {
+      settingsRequest("/api/dismissed-suggestions", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ dismissed: next }),
@@ -1572,7 +1575,7 @@ function LedgerApp({warning}) {
 
   const loadBudgets = useCallback(async () => {
     try {
-      const res = await fetch("/api/budgets", {
+      const res = await settingsRequest("/api/budgets", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1588,22 +1591,23 @@ function LedgerApp({warning}) {
     if (authed) loadBudgets();
   }, [authed, loadBudgets]);
 
-  // Optimistic local update + persist the full map.
-  const saveBudgets = useCallback((next) => {
-    setBudgets(next);
-    fetch("/api/budgets", {
-      method: "PUT",
-      headers: buildAuthHeaders(),
-      body: JSON.stringify({ budgets: next }),
-    }).catch(() => {});
-  }, []);
+  const saveBudgets = useCallback(async (next) => {
+    try {
+      const res=await settingsRequest("/api/budgets", {
+        method:"PUT", headers:buildAuthHeaders(), body:JSON.stringify({budgets:next}),
+      });
+      if(!res.ok)return false;
+      setBudgets(next);
+      return true;
+    } catch {return false;}
+  }, [settingsRequest]);
 
   // ---- CK category map load / save ------------------------------------------
   const [ckCategoryMap, setCkCategoryMap] = useState(() => currentCkCategoryMapConfig());
 
   const loadCkCategoryMap = useCallback(async () => {
     try {
-      const res = await fetch("/api/ck-category-map", {
+      const res = await settingsRequest("/api/ck-category-map", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1628,7 +1632,7 @@ function LedgerApp({warning}) {
   const saveCkCategoryMap = useCallback((nextMapObj) => {
     applyCkCategoryMapConfig(nextMapObj);
     setCkCategoryMap(currentCkCategoryMapConfig());
-    return fetch("/api/ck-category-map", {
+    return settingsRequest("/api/ck-category-map", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ map: nextMapObj }),
@@ -1652,7 +1656,7 @@ function LedgerApp({warning}) {
   // migrated rules array so the caller can apply it.
   const migrateAppleDailyCashRule = useCallback(async (currentRules) => {
     try {
-      const res = await fetch("/api/apple-daily-cash-rule", {
+      const res = await settingsRequest("/api/apple-daily-cash-rule", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1706,7 +1710,7 @@ function LedgerApp({warning}) {
       if (!created.length) {
         // Nothing new to create, but the legacy rule is still populated — blank
         // it out so we never re-check on future loads.
-        fetch("/api/apple-daily-cash-rule", {
+        settingsRequest("/api/apple-daily-cash-rule", {
           method: "PUT",
           headers: buildAuthHeaders(),
           body: JSON.stringify({ rule: { providerPattern: "", keywords: [], destinationCategory: "" } }),
@@ -1716,12 +1720,12 @@ function LedgerApp({warning}) {
 
       const merged = [...created, ...(currentRules || [])];
       // Persist the merged rules and the "migrated" marker.
-      fetch("/api/category-description-rules", {
+      settingsRequest("/api/category-description-rules", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ rules: merged }),
       }).catch(() => {});
-      fetch("/api/apple-daily-cash-rule", {
+      settingsRequest("/api/apple-daily-cash-rule", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ rule: { providerPattern: "", keywords: [], destinationCategory: "" } }),
@@ -1734,7 +1738,7 @@ function LedgerApp({warning}) {
 
   const loadCategoryDescriptionRules = useCallback(async () => {
     try {
-      const res = await fetch("/api/category-description-rules", {
+      const res = await settingsRequest("/api/category-description-rules", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1768,7 +1772,7 @@ function LedgerApp({warning}) {
     );
     applyCategoryDescriptionRulesConfig(clean);
     setCategoryDescriptionRules(currentCategoryDescriptionRulesConfig());
-    return fetch("/api/category-description-rules", {
+    return settingsRequest("/api/category-description-rules", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ rules: clean }),
@@ -1778,7 +1782,7 @@ function LedgerApp({warning}) {
   // ---- Config (accounts + categories) load / save --------------------------
   const loadConfig = useCallback(async () => {
     try {
-      const res = await fetch("/api/config", {
+      const res = await settingsRequest("/api/config", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1798,7 +1802,7 @@ function LedgerApp({warning}) {
     const next = { ...currentConfig(), ...patch };
     applyConfig(next);
     setConfig(currentConfig());
-    fetch("/api/config", {
+    settingsRequest("/api/config", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ config: next }),
@@ -1809,7 +1813,7 @@ function LedgerApp({warning}) {
   // Keep the editor open on failure so a correction is never silently lost.
   const saveMerchantOverrides = useCallback(async (overrides) => {
     const next = { ...currentConfig(), merchantOverrides: sanitizeMerchantOverrides(overrides) };
-    const res = await fetch("/api/config", {
+    const res = await settingsRequest("/api/config", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ config: next }),
@@ -1986,7 +1990,7 @@ function LedgerApp({warning}) {
         if (v === oldName) { am[k] = nn; ch = true; } else am[k] = v;
       }
       if (ch) {
-        fetch("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
+        settingsRequest("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
         return am;
       }
       return prevMap;
@@ -2023,7 +2027,7 @@ function LedgerApp({warning}) {
         am[k] = v;
       }
       if (!ch) return prevMap;
-      fetch("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
+      settingsRequest("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
       return am;
     });
     const aliasesObj = currentAliasConfig();
@@ -2207,7 +2211,10 @@ function LedgerApp({warning}) {
         </div>
       )}
 
-      {error ? <div style={S.errorBar}>{error}</div> : null}
+      {Object.entries(settingErrors).map(([path,e])=>e && <div key={path} role="alert" style={S.errorBar}>
+        {path.slice(5)} · {e.message} {e.retry && <button style={S.reviewLink} onClick={e.retry}>Retry</button>}
+      </div>)}
+      {error ? <div style={S.errorBar} role="alert">{error}</div> : null}
 
       <main style={S.main}>
         {!loading && (tab==="import" || (F.D1 && visitedImport)) && <div hidden={tab!=="import"}>
@@ -2257,7 +2264,7 @@ function LedgerApp({warning}) {
             onUpdateMany={updateMany}
           />
         ) : tab === "import" ? null : tab === "settings" ? (
-          <SettingsTab
+          <SettingsTab hideValues={hideValues}
             transactions={transactions}
             accountMap={accountMap}
             accountAliases={accountAliases}
@@ -2492,9 +2499,7 @@ function Header({ hideValues, onToggleHide, onLogout, saving, savedAt, dirty, sa
         <IconButton onClick={onToggleHide} title={hideValues ? "Show values" : "Hide values"}>
           {hideValues ? <EyeOff size={16} /> : <Eye size={16} />}
         </IconButton>
-        <IconButton onClick={onLogout} title="Log out">
-          <LogOut size={16} />
-        </IconButton>
+        {!F.D3 && <IconButton onClick={onLogout} title="Log out"><LogOut size={16} /></IconButton>}
       </div>
     </header>
   );
@@ -2505,6 +2510,7 @@ function IconButton({ children, ...props }) {
     <button
       {...props}
       style={{
+        minHeight:F.D3?44:undefined,minWidth:F.D3?44:undefined,
         background: "transparent",
         border: "none",
         color: "#cbd5e1",
@@ -3985,7 +3991,7 @@ function MonthlyBarCard({ byBucket, hideValues, fmtK, fmtKTooltip, fmtBucketLabe
                   dataKey={dataKey}
                   position="top"
                   content={({ x, y, width, value }) =>
-                    hideValues || !value ? null : (
+                    hideValues || !value || (F.D3 && width<40) ? null : (
                       <text x={x + width / 2} y={y - 4} textAnchor="middle" fill="#6b7280" fontSize={10}>
                         {axisFmt(value)}
                       </text>
@@ -6288,7 +6294,7 @@ function Transactions({ transactions, money, hideValues, isWide, onDelete, onUpd
       </div>
 
       {editing ? (
-        <EditModal
+        <EditModal hideValues={hideValues}
           txn={editing}
           onClose={() => setEditing(null)}
           onSave={(updated) => {
@@ -6860,7 +6866,14 @@ function Field({ label, children, style }) {
 // Edit transaction (modal)
 // ===========================================================================
 
-function EditModal({ txn, onClose, onSave }) {
+function EditModal({ txn, onClose, onSave, hideValues }) {
+  const [reveal,setReveal]=useState(false);
+  useEffect(()=>{
+    if(!F.D3)return;
+    const key=e=>{if(e.key==="Escape")onClose();};
+    window.addEventListener("keydown",key);
+    return ()=>window.removeEventListener("keydown",key);
+  },[onClose]);
   const [date, setDate] = useState(txn.date || todayISO());
   const [description, setDescription] = useState(txn.description || "");
   const [amount, setAmount] = useState(String(Number(txn.amount) || 0));
@@ -6936,7 +6949,7 @@ function EditModal({ txn, onClose, onSave }) {
               Source description (audit): <span style={{ color: "#cbd5e1" }}>{txn.providerDescription}</span>
             </div>
           ) : null}
-          <Field label="Amount (USD)">
+          {F.S2 && hideValues && !reveal ? <button type="button" onClick={()=>setReveal(true)} style={S.secondaryBtn}>Reveal amount for this edit</button> : <Field label="Amount (USD)">
             <input
               type="number"
               inputMode="decimal"
@@ -6950,7 +6963,7 @@ function EditModal({ txn, onClose, onSave }) {
               Use a negative value for a reversal — a refund on an expense or a
               cashback/tax clawback on income — to net it out of that category.
             </div>
-          </Field>
+          </Field>}
           <Field label="Category">
             <select value={category} onChange={(e) => setCategory(e.target.value)} style={S.input}>
               {CATEGORIES.map((c) => (
@@ -8157,7 +8170,11 @@ function SnapshotsSection({ onRestore }) {
 
 // Settings editor for the monthly budgets map ({ [category]: number }).
 // Draft is local; "Save budgets" persists only positive numeric values.
-function BudgetsSection({ budgets, expenseCategories, onSave }) {
+function BudgetsSection({ budgets, expenseCategories, onSave, hideValues }) {
+  const [busy,setBusy]=useState(false);
+  const [failed,setFailed]=useState(false);
+  const [reveal,setReveal]=useState(false);
+  useEffect(()=>setReveal(false),[hideValues]);
   const [draft, setDraft] = useState(() => ({ ...(budgets || {}) }));
   const [dirty, setDirty] = useState(false);
   useEffect(() => {
@@ -8168,15 +8185,19 @@ function BudgetsSection({ budgets, expenseCategories, onSave }) {
     setDraft((d) => ({ ...d, [cat]: v }));
     setDirty(true);
   };
-  const handleSave = () => {
+  const handleSave = async () => {
     const clean = {};
     for (const cat of expenseCategories) {
       const n = parseFloat(draft[cat]);
       if (Number.isFinite(n) && n > 0) clean[cat] = n;
     }
-    onSave(clean);
-    setDirty(false);
+    setBusy(true);
+    const ok=await onSave(clean);
+    setBusy(false);
+    setFailed(!ok);
+    if(ok){setDirty(false);setReveal(false);}
   };
+  if(F.S2 && hideValues && !reveal) return <button style={S.secondaryBtn} onClick={()=>setReveal(true)}>Reveal budgets for this edit</button>;
   const count = Object.values(budgets || {}).filter((v) => Number(v) > 0).length;
   return (
     <CollapsibleCard title="Monthly budgets" badge={count}>
@@ -8195,6 +8216,7 @@ function BudgetsSection({ budgets, expenseCategories, onSave }) {
               step="10"
               inputMode="decimal"
               placeholder="—"
+              aria-label={cat+" monthly limit"} disabled={busy}
               value={draft[cat] ?? ""}
               onChange={(e) => setVal(cat, e.target.value)}
               style={{ ...S.input, width: 110, textAlign: "right" }}
@@ -8203,8 +8225,8 @@ function BudgetsSection({ budgets, expenseCategories, onSave }) {
         ))}
       </div>
       {dirty && (
-        <button onClick={handleSave} style={{ ...S.primaryBtn, marginTop: 12 }}>
-          Save budgets
+        <button disabled={busy} onClick={handleSave} style={{ ...S.primaryBtn, marginTop: 12 }}>
+          {busy?"Saving…":failed?"Not saved · Retry":"Save budgets"}
         </button>
       )}
     </CollapsibleCard>
@@ -8244,7 +8266,7 @@ function SettingsRow({ label, value, pill, dot, danger, chevron = true, first, o
 // back always lands on the list again. The section components themselves are
 // unchanged; BareCardContext strips their own CollapsibleCard chrome while
 // they render inside a sub-view.
-function SettingsTab({
+function SettingsTab({ hideValues,
   transactions, accountMap, accountAliases, onSaveAccountAliases,
   dismissedSuggestions, onDismissSuggestion,
   ckCategoryMap, onSaveCkCategoryMap,
@@ -8475,7 +8497,7 @@ function SettingsTab({
         );
       case "budgets":
         return (
-          <BudgetsSection
+          <BudgetsSection hideValues={hideValues}
             budgets={budgets}
             expenseCategories={config.expenseCategories}
             onSave={onSaveBudgets}
@@ -8563,6 +8585,7 @@ function DataBackupSection({ transactions, onRestore }) {
   }, [importStatus]);
 
   const handleBackup = () => {
+    if(F.S2 && !window.confirm("This file contains full financial values. Store it privately. Continue?"))return;
     const payload = { transactions, exportedAt: new Date().toISOString() };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     triggerDownload(blob, `household-transactions-backup-${todayISO()}.json`);
@@ -10115,7 +10138,7 @@ function ImportTransactions({ active, savedAt, update, remove,
                           <React.Fragment key={t.id}>
                             <tr onClick={() => toggleRow(t.id)} style={{ cursor: "pointer", opacity: checked ? 1 : 0.5, background: rowBg }}>
                               <td style={{ ...S.td, textAlign: "center" }}>
-                                <input type="checkbox" checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
+                                <input type="checkbox" aria-label={"Import "+t.description} checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
                               </td>
                               <td style={{ ...S.td, color: "#cbd5e1", whiteSpace: "nowrap" }}>{t.date}</td>
                               <td style={{ ...S.td, color: "#e5e7eb", whiteSpace: "normal", overflowWrap: "anywhere", minWidth: 260 }}>
@@ -10133,7 +10156,7 @@ function ImportTransactions({ active, savedAt, update, remove,
                               <td style={S.td} onClick={(e) => e.stopPropagation()}>
                                 <select
                                   value={t.category}
-                                  onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
+                                  aria-label={"Category for "+t.description} onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
                                   style={S.cellSelect}
                                 >
                                   {CATEGORIES.map((c) => (
@@ -10169,7 +10192,7 @@ function ImportTransactions({ active, savedAt, update, remove,
                         onClick={() => toggleRow(t.id)}
                         style={{ ...S.txnRow, cursor: "pointer", gap: 10, opacity: checked ? 1 : 0.5, border: certain ? "none" : undefined }}
                       >
-                        <input type="checkbox" checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
+                        <input type="checkbox" aria-label={"Import "+t.description} checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ fontSize: 14, color: "#e5e7eb", overflowWrap: "anywhere" }}>
                             {t.description || t.category}
@@ -10181,7 +10204,7 @@ function ImportTransactions({ active, savedAt, update, remove,
                             <select
                               value={t.category}
                               onClick={(e) => e.stopPropagation()}
-                              onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
+                              aria-label={"Category for "+t.description} onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
                               style={S.importCatSelect}
                             >
                               {CATEGORIES.map((c) => (
@@ -11007,6 +11030,7 @@ const S = {
   // `select` but sized to sit inline next to the date/account line without
   // breaking the row layout or the sticky import bar below it.
   importCatSelect: {
+    minHeight:F.D3?44:undefined,
     flex: "0 1 auto",
     minWidth: 0,
     maxWidth: 130,
@@ -11029,6 +11053,7 @@ const S = {
     background: "#12161c",
   },
   importStatusFilterBtn: (active) => ({
+    minHeight:F.D3?44:undefined,
     flex: 1,
     minHeight: 30,
     padding: "4px 10px",
@@ -11097,6 +11122,7 @@ const S = {
     cursor: "pointer",
   },
   linkBtn: {
+    minHeight:F.D3?44:undefined,
     background: "transparent",
     border: "none",
     color: "#0A84FF",
@@ -11611,6 +11637,7 @@ const S = {
   },
   // Toggle pill used in MonthlyBarCard (Income / Expense selector)
   togglePill: (active) => ({
+    minHeight:F.D3?44:undefined,
     background: active ? "rgba(10,132,255,0.75)" : "transparent",
     border: active ? "1px solid #0A84FF" : "1px solid #3a3f4a",
     color: active ? "#fff" : "#8b94a3",
@@ -11635,6 +11662,7 @@ const S = {
     boxShadow: "inset 0 1px 2px rgba(0,0,0,0.2)",
   },
   segmentedBtn: (active) => ({
+    minHeight:F.D3?44:undefined,
     background: active ? "rgba(10,132,255,0.75)" : "transparent",
     border: "none",
     color: active ? "#fff" : "#8b94a3",

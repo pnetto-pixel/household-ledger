@@ -7,6 +7,7 @@
 // as api/account-map.js / api/config.js but with the ":accountaliases" suffix.
 // "portfolio:<scope>:<hash>:holdings" -> "household:<scope>:<hash>:accountaliases"
 
+import { putSettings } from '../lib/settings.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -85,7 +86,9 @@ export default async function handler(req, res) {
       const clean = sanitize(aliases);
       const savedAt = new Date().toISOString();
       const payload = JSON.stringify({ aliases: clean, savedAt });
-      await redis.set(storageKey, payload);
+      if (!await putSettings(redis,storageKey,payload,req.body.expectedSavedAt)) {
+        return res.status(409).json({error:'Settings changed on another device'});
+      }
       return res.status(200).json({ ok: true, savedAt, aliases: clean });
     }
 

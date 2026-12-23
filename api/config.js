@@ -12,6 +12,7 @@
 // respeitar o limite de 12 Serverless Functions do plano Vercel Hobby, mesmo
 // padrão usado por api/simplefin-sync.js?pending=1.
 
+import { putSettings } from '../lib/settings.js';
 import { getRedis } from '../lib/redis.js';
 import { features as F } from '../lib/features.js';
 import { authenticate, loginWithGoogle, logout, sessionCookie, trustedRequest } from '../lib/auth.js';
@@ -166,7 +167,9 @@ export default async function handler(req, res) {
       const clean = sanitize(config);
       const savedAt = new Date().toISOString();
       const payload = JSON.stringify({ config: clean, savedAt });
-      await redis.set(storageKey, payload);
+      if (!await putSettings(redis,storageKey,payload,req.body.expectedSavedAt)) {
+        return res.status(409).json({error:'Settings changed on another device'});
+      }
       return res.status(200).json({ ok: true, savedAt, config: clean });
     }
 
