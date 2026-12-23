@@ -6,24 +6,15 @@
 // the client, same as the Credit Karma/CSV import pipeline (dedup + account
 // mapping happen there, not here).
 //
-// Auth: Google session via x-session-token (lib/auth.js).
-//
-// Credential: SIMPLEFIN_ACCESS_URL env var — a SimpleFin Bridge "Access URL"
-// in the form https://<user>:<pass>@bridge.simplefin.org/simplefin. The
-// username/password are embedded in the URL itself (SimpleFin's own scheme,
-// no separate OAuth flow), so we just GET "<access url>/accounts" with those
-// credentials attached and SimpleFin returns { accounts: [{ transactions,
-// holdings }] } — this handler's live-fetch response also includes
-// `holdings` (mapped, minimal interpretation) alongside `transactions`.
+// Requires a household session. SIMPLEFIN_ACCESS_URL is server-only.
+// Balance requests omit transactions and holdings with minimization enabled.
 //
 // The actual fetch+mapping logic lives in lib/simplefin.js, shared with the
 // daily cron endpoint (api/cron/simplefin-sync.js, Phase 2) — this handler
 // is just the manual/on-demand entry point into it.
 //
-// This file also serves the pending-queue read/clear routes
-// (?pending=1 GET/DELETE) that the daily cron populates — folded in here
-// instead of a separate api/simplefin-pending.js file to stay under
-// Vercel Hobby's 12-Serverless-Function-per-deployment limit.
+// The cron queue is read-only here. C1 reconciles it after ledger writes.
+// Disabling C1 pauses reconciliation while keeping unreviewed rows intact.
 
 import { features as F } from '../lib/features.js';
 import { bankRow, logSync, recentSyncs } from '../lib/sync-state.js';
@@ -99,15 +90,7 @@ async function handlePending(req, res, auth) {
     }
   }
 
-  if (req.method === 'DELETE' && !F.C1) {
-    try {
-      await redis.del(pendingKey);
-      return res.status(200).json({ ok: true });
-    } catch (err) {
-      return res.status(500).json({ error: 'Unable to complete request' });
-    }
-  }
-
+  // Stale clients may still request DELETE. Never drop an entire pending batch.
   return res.status(405).json({ error: 'Method not allowed' });
 }
 

@@ -12,10 +12,7 @@
 // Auth: Vercel Cron Jobs send `Authorization: Bearer <CRON_SECRET>`
 // automatically when the CRON_SECRET env var is configured on the project
 // (https://vercel.com/docs/cron-jobs/manage-cron-jobs#securing-cron-jobs).
-// This is a single-tenant app (one household, one APP_PASSWORD), so instead
-// of a human x-app-password header we derive the one-and-only storage key
-// straight from process.env.APP_PASSWORD via the same passwordStorageKey()
-// used everywhere else.
+// One household. Share the same namespace derivation as interactive requests.
 
 import { getRedis } from '../../lib/redis.js';
 import { features as F } from '../../lib/features.js';

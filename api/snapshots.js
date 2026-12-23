@@ -1,13 +1,8 @@
 // api/snapshots.js
 // GET:            { snapshots: [ "YYYY-MM-DD", ... ] }   (newest first)
 // GET ?date=...:  { date, transactions, savedAt, count }
-// Authenticated household session required. Read-only — restoring goes through the
-// normal client restore flow (PUT /api/transactions), so optimistic
-// concurrency and server-side validation still apply.
-//
-// Snapshots are written by api/transactions.js on the first successful PUT
-// of each UTC day under "<transactionsKey>:snapshot:YYYY-MM-DD" (TTL 7d).
-// This endpoint only lists/reads them for the Settings UI.
+// Authenticated household session required. The household query supports
+// versioned GET/PUT with compare-and-swap. Daily copies are read-only.
 
 import {features as F} from '../lib/features.js';
 import {retentionDays} from '../lib/archive-schema.js';

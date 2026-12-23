@@ -1,4 +1,4 @@
-# Household Ledger · v1.81.0
+# Household Ledger · v1.82.0
 
 Aplicativo mobile-first de controle financeiro doméstico. Registra
 transações da casa (despesas e receitas) por categoria e conta, com
@@ -31,7 +31,24 @@ O `feature-auditor` deve conferir, como parte da checklist de auditoria, que
 o diff inclui o bump nos dois arquivos antes de aprovar — se faltar, isso é
 motivo de reprovação (devolver ao coder), não um detalhe opcional.
 
-Versão atual: **v1.81.0** —
+Versão atual: **v1.82.0** — revisão de segurança, confiabilidade, design e análise.
+
+Antes da publicação, defina `ALLOWED_EMAILS` no servidor e preserve a chave da casa.
+A versão usa cookie de sessão, revogação no logout e bloqueio entre abas.
+Os editores seguem a privacidade dos valores. Import preserva o lote durante a
+navegação, pagina em grupos de 100 e só retira pendências SimpleFin após gravação.
+Há histórico por provedor, revisão das correções Venmo, navegação dos cartões para
+lançamentos e revisão do mês com alertas e possíveis recorrências.
+
+Gravações de configurações usam versões. O rascunho local mantém alterações
+por usuário e casa para recuperar conflitos. Backup criptografado inclui
+configurações e exige uma cópia de segurança verificada antes de restaurar.
+As cópias automáticas de transações conservam a janela de sete dias.
+Consulte [Operação e rollback](ROLLBACK.md) para os 19 controles e as
+dependências de implantação. As seções históricas abaixo refletem as versões
+em que foram escritas.
+
+Versão anterior: **v1.81.0** —
 as regras do ranking por conta agora incluem **Venmo / Venmo Card → VENMO**
 e **Lowes / Lowes Card → LOWES**, mantendo **Amazon Card → AMAZON**.
 O editor informa os lançamentos fixos de cada comerciante e permite corrigir
@@ -1188,7 +1205,7 @@ Services), substitui a senha de app compartilhada** (`lib/auth.js`,
 endpoint `POST /api/config?googleLogin=1` (dobrado em `api/config.js` para
 respeitar o limite de 12 Serverless Functions do Vercel Hobby), `src/App.jsx`,
 `index.html`). Allowlist fixa de 2
-emails (`pnetto@gmail.com`, `belasp@hotmail.com`, via env `ALLOWED_EMAILS`).
+emails (`membro@example.org`, `membro@example.org`, via env `ALLOWED_EMAILS`).
 O client carrega o script `accounts.google.com/gsi/client` (tag, sem
 dependência nova) e troca o ID token do Google por uma sessão própria do
 servidor (token opaco de 32 bytes, guardado em Redis
@@ -2711,17 +2728,14 @@ household-ledger/
 
 ## Autenticação e armazenamento
 
-**Autenticação via Google Identity Services** (reinstated na v1.55.0, depois
-de ter sido removida na v1.30.0 — ver os dois changelogs no topo do
-documento para o histórico completo). O client troca o ID token do Google
-(usado uma única vez, no login) por uma sessão própria do servidor: token
-opaco de 32 bytes, guardado em Redis (`household:session:<token>`, TTL 30
-dias), enviado em todo request seguinte via header `x-session-token`
-(`lib/auth.js`, `authenticate()`). Allowlist fixa de 2 emails
-(`pnetto@gmail.com`, `belasp@hotmail.com`, configurável via env
-`ALLOWED_EMAILS`). `APP_PASSWORD` **não é mais checado como credencial** —
-segue lido, se presente, só para reproduzir a mesma `storageKey` de antes
-(sem ele, cai para `HOUSEHOLD_ID` ou um fallback fixo).
+A sessão Google usa um identificador opaco armazenado no Redis e um cookie
+`__Host-hh_session` com Secure, HttpOnly e SameSite=Lax. A validade máxima
+é 30 dias com expiração por inatividade de 30 minutos. O servidor verifica a
+lista obrigatória `ALLOWED_EMAILS` a cada acesso. O marcador `cookie` em
+localStorage apenas indica que o cliente deve tentar retomar uma sessão.
+Escritas da PWA usam o cabeçalho X-Ledger e verificação da origem.
+O logout chama POST em `/api/config?logout=1`. Se o aparelho estiver offline,
+o bloqueio é local e a revogação remota pode ficar sem confirmação.
 
 A chave de armazenamento continua fixa e compartilhada entre os dois
 emails, derivada da mesma seed de sempre (`APP_PASSWORD`/`HOUSEHOLD_ID`) via
@@ -2736,33 +2750,22 @@ portfolio:pwd:<hash>:holdings    ->  household:pwd:<hash>:transactions
 
 Assim o ledger nunca colide com nenhum blob de portfolio.
 
-**Concorrência (v1.30.0)**: o PUT de `/api/transactions` é otimista — o
-client envia `expectedSavedAt` (o `savedAt` que carregou/salvou por último)
-e o server responde **409** se o valor persistido divergir (outro
-dispositivo salvou no meio). O client então recarrega do server e avisa o
-usuário para refazer a última mudança. Clientes sem o campo mantêm o
-last-write-wins antigo (back-compat).
+**Concorrência.** O PUT de transações usa `expectedSavedAt` e `clientId`.
+Um 409 inicia uma mesclagem de três versões. Edições incompatíveis do mesmo
+lançamento exigem escolha. Operações locais ficam no dispositivo até confirmação.
+Cada conjunto de configurações também pode usar `expectedSavedAt`. Clientes
+legados sem o campo mantêm o contrato antigo.
 
-**Snapshots (v1.30.0; TTL reduzido de 30 → 7 dias na v1.56.5 após um
-incidente de `maxmemory` no Redis — ver changelog v1.56.5)**: o primeiro PUT
-bem-sucedido de cada dia (UTC) grava uma cópia imutável em
-`household:*:transactions:snapshot:YYYY-MM-DD` com TTL de 7 dias
-(`SET NX` — só o primeiro estado do dia; `sweepOldSnapshots` varre
-explicitamente snapshots fora da janela, já que baixar o TTL só afeta
-gravações novas). Aditivo, nunca lido pelo app; rede de segurança contra um
-save/restore ruim (restauração manual via Redis).
+**Cópias e recuperação.** O primeiro snapshot gravado com sucesso no dia UTC
+expira em até sete dias. A lista e o conteúdo estão em Settings → Daily snapshots.
+Para backup completo, GET/PUT em `/api/snapshots?household=1` usam formato
+versionado, conferência das revisões e escrita atômica. Consulte ROLLBACK.md.
 
-**Fila de pendências do SimpleFin cron (v1.49.0)**: chave Redis auxiliar
-`household:<storageKey>:simplefin-pending`, payload `{ transactions: [...],
-lastFetchAt }`. Totalmente separada da chave principal
-`household:*:transactions` — não faz parte do contrato de dados de
-transações propriamente dito. Escrita apenas por
-`api/cron/simplefin-sync.js` (merge append-only por `id`, nunca sobrescreve
-o histórico da fila); lida/limpa via GET/DELETE em
-`api/simplefin-sync.js?pending=1` (mesmo arquivo do sync manual, para não
-estourar o limite de Serverless Functions do plano Hobby). A gravação no
-ledger real segue manual — a
-fila só existe para alimentar a tela de revisão/import na tab Import.
+**Fila SimpleFin.** O cron e o PUT confirmado reconciliam a chave auxiliar
+`household:*:transactions:simplefin-pending` com os IDs do ledger, comparando
+os dois conteúdos no Redis antes da troca. O cron não importa transações.
+Pendências antigas recebem aviso. O histórico por provedor guarda os últimos
+20 eventos com contagens e horários, sem descrições ou valores.
 
 **Snapshot Venmo/Plaid (v1.76.0, PR #285)**: chave auxiliar
 `household:*:transactions:plaid-venmo`, independente da fila legada, guarda
@@ -2775,12 +2778,10 @@ Retry de mutação durante paginação recomeça do cursor salvo. Não há escri
 na chave principal do ledger. Cache de 60s evita repetição imediata de fetch.
 
 `GET /api/simplefin-sync?pending=1` combina a fila SimpleFin com o snapshot
-Venmo, filtrando contas Venmo ignoradas; `DELETE ?pending=1` limpa apenas a
-fila SimpleFin, preservando cursor/histórico Venmo para revisão posterior.
-Transações ainda pendentes no banco ficam somente no estado do provedor e
-não são oferecidas para import. Modificações e remoções atualizam o snapshot;
-se afetarem valor/data ou removerem lançamentos já importados, a prévia avisa
-para revisão manual em Transactions, preservando os dados/categorias salvos.
+Venmo, filtrando contas Venmo ignoradas. Pendências bancárias não entram na
+prévia. Em Import, alterações e remoções recebem uma revisão explícita. O
+campo opcional `bankReview` mantém a decisão e até cinco eventos, sem alterar
+categorias manuais. A fila SimpleFin e o snapshot Venmo continuam separados.
 A listagem reutilizável pode conter registros já importados: o dedup existente
 os reconhece, e a contagem Pending review exclui duplicatas certas.
 
@@ -2798,7 +2799,7 @@ os reconhece, e a contagem Pending review exclui duplicatas certas.
 | `CRON_SECRET`            | protege `api/cron/simplefin-sync.js` (v1.49.0); precisa ser configurada manualmente na Vercel — sem ela o endpoint sempre responde 401 (fail-safe) |
 | `GOOGLE_CLIENT_ID`       | login Google (v1.55.0, server) — valida o `aud` do ID token contra o tokeninfo do Google |
 | `VITE_GOOGLE_CLIENT_ID`  | login Google (v1.55.0, client) — id do botão/GIS  |
-| `ALLOWED_EMAILS`         | login Google (v1.55.0, opcional) — allowlist; default já cobre os 2 emails da casa |
+| `ALLOWED_EMAILS`         | Obrigatória no servidor. E-mails autorizados separados por vírgulas. |
 
 As quatro variáveis Plaid são configuradas na Vercel em Production, sem
 prefixo `VITE_`; credenciais não entram no bundle, respostas ou logs. Não há

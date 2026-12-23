@@ -590,7 +590,7 @@ const usd0 = new Intl.NumberFormat("en-US", {
 function buildAuthHeaders() {
   const headers = { "Content-Type": "application/json", "X-Ledger": "1" };
   const token = localStorage.getItem("household_session");
-  if (token && token !== "cookie") headers["x-session-token"] = token;
+  if (!F.S3 && token && token !== "cookie") headers["x-session-token"] = token;
   return headers;
 }
 
@@ -727,7 +727,7 @@ function idleExpired() {
 // path, so the pending copy is discarded with a notice instead).
 
 // Single source for the version shown in the header and in diagnostics.
-const APP_VERSION = "v1.81.0";
+const APP_VERSION = "v1.82.0";
 
 const PENDING_SAVE_KEY = "household_pending_save";
 
@@ -824,6 +824,7 @@ function signOutDevice() {
   localStorage.removeItem("household_session");
   if (F.S1 || F.S3) {
     sessionStorage.setItem("logoutWarning","Locked locally. Server sign-out not confirmed.");
+    window.dispatchEvent(new Event("signed-out"));
     fetch("/api/config?logout=1",{method:"POST",headers,keepalive:true}).then(res=>{
       if (res.ok) {
         sessionStorage.removeItem("logoutWarning");
@@ -835,6 +836,7 @@ function signOutDevice() {
 
 export default function App() {
   const [warning,setWarning] = useState(() => sessionStorage.getItem("logoutWarning"));
+  const [sessionGeneration,setSessionGeneration]=useState(0);
   useEffect(() => {
     const update=()=>setWarning(sessionStorage.getItem("logoutWarning"));
     function sync(e) {
@@ -843,11 +845,13 @@ export default function App() {
         location.reload();
       }
     }
+    const locked=()=>{update();setSessionGeneration(v=>v+1);};
+    window.addEventListener("locked",locked);
     window.addEventListener("storage",sync);
     window.addEventListener("signed-out",update);
-    return ()=>{window.removeEventListener("storage",sync);window.removeEventListener("signed-out",update);};
+    return ()=>{window.removeEventListener("locked",locked);window.removeEventListener("storage",sync);window.removeEventListener("signed-out",update);};
   },[]);
-  return <LedgerApp warning={warning} />;
+  return <LedgerApp key={sessionGeneration} warning={warning} />;
 }
 
 const Navigation = React.createContext(null);
@@ -880,6 +884,7 @@ function LedgerApp({warning}) {
   }, []); // mount only — boot-time purge of an expired session's password
   const [transactions, setTransactions] = useState([]);
   const [tab, setTab] = useState("home");
+  useLayoutEffect(()=>{ if(mainRef.current) mainRef.current.scrollTop=0; },[tab]);
   const [visitedImport, setVisitedImport] = useState(false);
   useEffect(()=>{if(tab==="import")setVisitedImport(true);},[tab]);
   // Which Settings screen the tab opens on. The Settings tab is a grouped
@@ -900,6 +905,11 @@ function LedgerApp({warning}) {
   const [hideValues, setHideValues] = useState(
     () => localStorage.getItem("household_hide") === "1"
   );
+  useEffect(()=>{
+    const change=e=>{if(F.S2 && e.key==="household_hide")setHideValues(e.newValue==="1");};
+    window.addEventListener("storage",change);
+    return ()=>window.removeEventListener("storage",change);
+  },[]);
   const [settingErrors,setSettingErrors]=useState({});
   const settingsRequest=useMemo(()=>settingsClient((path,e)=>setSettingErrors(current=>({...current,[path]:e}))),[]);
   const [loading, setLoading] = useState(true);
@@ -915,13 +925,20 @@ function LedgerApp({warning}) {
   const pendingRestoreRef = useRef(null);
   const scope=useRef("");
   const [recovery,setRecovery]=useState(null);
+  const recoveryOpen=useRef(false);
+  useLayoutEffect(()=>{recoveryOpen.current=!!recovery;},[recovery]);
   const [diskError,setDiskError]=useState(false);
+  const [recoverReveal,setRecoverReveal]=useState(false);
+  const draftSource=useRef(null);
   const draftRef=useRef(null);
   const persistDraft=useCallback((next)=>{
     if(!scope.current)return;
     try{
       const draft={ops:changes(baseTransactionsRef.current,next),importIds:[...importIds.current],at:Date.now()};
       localStorage.setItem(scope.current,JSON.stringify(draft));
+      const old=draftSource.current;
+      if(old && old.key!==scope.current && localStorage.getItem(old.key)===old.text) localStorage.removeItem(old.key);
+      draftSource.current=null;
       draftRef.current=next;
       setDiskError(false);
     }catch{setDiskError(true);}
@@ -1003,11 +1020,17 @@ function LedgerApp({warning}) {
   // out of scope here, not worth persisting.
   const [importMethod, setImportMethod] = useState("sf");
   const [importSfRows, setImportSfRows] = useState([]);
-  const [importSfFromPending, setImportSfFromPending] = useState(false);
   const [importSelected, setImportSelected] = useState(() => new Set());
   const [importFileName, setImportFileName] = useState("");
   const [importError, setImportError] = useState("");
   const [importDone, setImportDone] = useState("");
+
+  function confirmImport(rows) {
+    if(!importIds.current.size)return;
+    let count=0;
+    for(const row of rows)if(importIds.current.delete(row.id))count++;
+    if(count>0)setImportDone(`Saved ${count} imported entries.`);
+  }
 
   // Format a money value, respecting the global eye toggle.
   const money = useCallback(
@@ -1033,6 +1056,7 @@ function LedgerApp({warning}) {
       });
       if (res.status === 401 || res.status === 403) {
         setAuthed(false);
+        sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
         localStorage.removeItem("household_session");
         setError("Authentication required.");
         return;
@@ -1044,7 +1068,7 @@ function LedgerApp({warning}) {
       const data = await res.json();
       const serverTxns = Array.isArray(data.transactions) ? data.transactions : [];
       const serverSavedAt = data.savedAt || null;
-      if(silent && (dirtyRef.current || saveInFlightRef.current))return;
+      if(silent && (dirtyRef.current || saveInFlightRef.current || recoveryOpen.current))return;
       baseTransactionsRef.current = serverTxns;
 
       // Restore a pending save from a previous session (offline close /
@@ -1055,8 +1079,10 @@ function LedgerApp({warning}) {
         let key;
         try {key=Object.keys(localStorage).find(k=>k.startsWith(prefix));}catch{setDiskError(true);}
         if(key && !silent) {
-          scope.current=key;
-          const draft=JSON.parse(localStorage.getItem(key));
+          const text=localStorage.getItem(key);
+          draftSource.current={key,text};
+          const draft=JSON.parse(text);
+          if(!Array.isArray(draft?.ops))throw Error("Could not read the local draft. Preserve browser storage for recovery.");
           const result=replay(draft.ops,serverTxns);
           if(result.conflicts.length) setRecovery({draft,server:serverTxns,choices:{}});
           else if(JSON.stringify(result.rows)!==JSON.stringify(serverTxns)){
@@ -1064,14 +1090,17 @@ function LedgerApp({warning}) {
             pendingRestoreRef.current=result.rows;
             setTransactions(result.rows);
             setError("Recovered unsaved changes. Saving…");
-          }else{localStorage.removeItem(key);setTransactions(serverTxns);}
+          }else{
+            if(localStorage.getItem(key)===text)localStorage.removeItem(key);
+            setTransactions(serverTxns);
+          }
           setSavedAt(serverSavedAt);
           loadedRef.current=true;
           lastLoadAtRef.current=Date.now();
           return;
         }
       }
-      const pending = readPendingSave();
+      const pending = silent ? null : readPendingSave();
       if (pending && (pending.baseSavedAt || null) === serverSavedAt) {
         // Repair rows the server would reject before re-queueing the save.
         // Without this a single malformed row (e.g. a synced transaction that
@@ -1156,6 +1185,11 @@ function LedgerApp({warning}) {
         const serverTxns = Array.isArray(data.transactions) ? data.transactions : [];
         const serverSavedAt = data.savedAt || null;
         if(F.C3) {
+          if(draftRef.current && draftRef.current!==localNext){
+            localNext=draftRef.current;
+            clearTimeout(debounceRef.current);
+            queuedSaveRef.current=null;
+          }
           const draft={ops:changes(baseTransactionsRef.current,localNext),importIds:[...importIds.current]};
           if(replay(draft.ops,serverTxns).conflicts.length) {
             setRecovery({draft,server:serverTxns,choices:{}});
@@ -1187,12 +1221,20 @@ function LedgerApp({warning}) {
         }
         const j = await putRes.json();
         const at = j.savedAt || new Date().toISOString();
-        merged.forEach(t=>importIds.current.delete(t.id));
+        confirmImport(merged);
         baseTransactionsRef.current = merged;
         savedAtRef.current = at;
         setSavedAt(at);
-        setTransactions(merged);
-        completeDraft(localNext);
+        if(F.C3 && draftRef.current && draftRef.current!==localNext){
+          const newer=mergeTransactions(localNext,draftRef.current,merged);
+          clearTimeout(debounceRef.current);
+          queuedSaveRef.current={next:newer};
+          setTransactions(newer);
+          persistDraft(newer);
+        }else{
+          setTransactions(merged);
+          completeDraft(localNext);
+        }
         setSaveError(null);
         setError("Changes from another device were merged with yours.");
         return { ok: true };
@@ -1226,7 +1268,7 @@ function LedgerApp({warning}) {
   const lastSaveShapeRef = useRef("");
 
   const save = useCallback(async function saveSerialized(next, { keepalive = false } = {}) {
-    if (!localStorage.getItem("household_session")) return;
+    if (!localStorage.getItem("household_session") || recoveryOpen.current) return;
     if (!navigator.onLine) {
       setSaveError("offline");
       return;
@@ -1270,6 +1312,7 @@ function LedgerApp({warning}) {
         // Wrong/rotated password — re-authenticating is the only fix. A
         // queued save would just hit the same wall; drop it.
         queuedSaveRef.current = null;
+        sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
         localStorage.removeItem("household_session");
         setAuthed(false);
         return;
@@ -1282,11 +1325,18 @@ function LedgerApp({warning}) {
         // old server-wins reload, telling the user to redo the change. The
         // pending mirror and queue are stale either way — the merge/load
         // path rebuilds state from the server.
-        const localNext = queuedSaveRef.current ? queuedSaveRef.current.next : next;
+        const localNext = F.C3 && draftRef.current ? draftRef.current : queuedSaveRef.current ? queuedSaveRef.current.next : next;
+        if(F.C3)clearTimeout(debounceRef.current);
         queuedSaveRef.current = null;
         if(!F.C3)clearPendingSave();
         const mergeResult = await tryMergeSave(localNext);
         if (mergeResult.ok) return;
+        if(F.C3){
+          setDirty(true);
+          setSaveError("conflict");
+          setError("Conflict unresolved. Your local changes are still pending. Retry online.");
+          return;
+        }
         // Fallback with field diagnostics: the 409 body carries the stored
         // savedAt + clientId of whoever wrote last — showing them (plus this
         // device's id and why the merge failed) turns a recurring conflict
@@ -1316,7 +1366,7 @@ function LedgerApp({warning}) {
       }
       const data = await res.json();
       const at = data.savedAt || new Date().toISOString();
-      next.forEach(t=>importIds.current.delete(t.id));
+      confirmImport(next);
       baseTransactionsRef.current = next;
       savedAtRef.current = at;
       setSavedAt(at);
@@ -1414,7 +1464,7 @@ function LedgerApp({warning}) {
   useEffect(() => {
     const flush = () => {
       if (!navigator.onLine) return;
-      if (dirtyRef.current && localStorage.getItem("household_session")) {
+      if (!recovery && dirtyRef.current && localStorage.getItem("household_session")) {
         if (debounceRef.current) clearTimeout(debounceRef.current);
         save(transactionsRef.current, { keepalive: true });
       }
@@ -1430,7 +1480,7 @@ function LedgerApp({warning}) {
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("beforeunload", flush);
     };
-  }, [save]);
+  }, [save,recovery]);
 
   // ---- Resync on return ----------------------------------------------------
   // The common iPhone flow is: leave the ledger, run the CK bookmarklet in
@@ -1442,7 +1492,7 @@ function LedgerApp({warning}) {
   // unsaved locally (dirty/in-flight saves own the state) and throttled to
   // once per 10s.
   useEffect(() => {
-    if (!authed) return;
+    if (!authed || recovery) return;
     const onVisibleResync = () => {
       if (document.visibilityState !== "visible") return;
       if (!loadedRef.current) return;
@@ -1456,7 +1506,7 @@ function LedgerApp({warning}) {
       document.removeEventListener("visibilitychange", onVisibleResync);
       window.removeEventListener("focus", onVisibleResync);
     };
-  }, [authed, load]);
+  }, [authed, load,recovery]);
 
   // ---- Idle auto-lock ------------------------------------------------------
   // Drop the stored password after IDLE_LOGOUT_MS without interaction. The
@@ -1476,8 +1526,20 @@ function LedgerApp({warning}) {
     // Throttle the localStorage write: interaction bursts (scrolling,
     // typing) refresh the timestamp at most every 30s.
     let lastTouch = Date.now();
+    let lastSessionCheck=lastTouch;
     const touch = () => {
+      if(idleExpired()){lockForIdle();return;}
       const now = Date.now();
+      if (F.S3 && now-lastSessionCheck>600000 && !idleExpired()) {
+        lastSessionCheck=now;
+        fetch("/api/config?active=1",{headers:buildAuthHeaders()}).then(res=>{
+          if(res.status===401 || res.status===403){
+            localStorage.removeItem("household_session");
+            sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
+            window.dispatchEvent(new Event("locked"));
+          }
+        }).catch(()=>{});
+      }
       if (now - lastTouch > 30000) {
         lastTouch = now;
         touchLastActive();
@@ -1508,11 +1570,11 @@ function LedgerApp({warning}) {
   // Retry the save when connectivity comes back — the offline banner promises
   // "changes will sync when reconnected", this is what actually does it.
   useEffect(() => {
-    if (isOnline && dirtyRef.current) {
+    if (authed && !recovery && isOnline && dirtyRef.current) {
       if (debounceRef.current) clearTimeout(debounceRef.current);
       save(transactionsRef.current);
     }
-  }, [isOnline, save]);
+  }, [isOnline, save,authed,recovery]);
 
   // ---- Account map load / save ---------------------------------------------
   const loadAccountMap = useCallback(async () => {
@@ -1792,12 +1854,12 @@ function LedgerApp({warning}) {
       }
 
       const merged = [...created, ...(currentRules || [])];
-      // Persist the merged rules and the "migrated" marker.
-      settingsRequest("/api/category-description-rules", {
+      // Only retire the old rule after a confirmed save.
+      await settingsRequest("/api/category-description-rules", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ rules: merged }),
-      }).catch(() => {});
+      });
       settingsRequest("/api/apple-daily-cash-rule", {
         method: "PUT",
         headers: buildAuthHeaders(),
@@ -2248,6 +2310,7 @@ function LedgerApp({warning}) {
 
   const logout = useCallback(() => {
     signOutDevice();
+    window.dispatchEvent(new Event("locked"));
     setAuthed(false);
     setTransactions([]);
   }, []);
@@ -2280,9 +2343,10 @@ function LedgerApp({warning}) {
       if(draft) importIds.current=new Set(draft.importIds);
       scheduleSave(rows);
     };
-    const describe=t=>t?[t.date,t.description,t.account,t.category,money(t.amount)].join(" · "):"Deleted";
+    const describe=t=>t?[t.date,t.description,t.account,t.category,recoverReveal?usd.format(t.amount):money(t.amount)].join(" · "):"Deleted";
     return <div style={{...S.app,maxWidth:560,padding:20,overflow:"auto"}}>
       <h2>Recover changes</h2>
+      {hideValues && <button style={S.reviewLink} onClick={()=>setRecoverReveal(v=>!v)}>{recoverReveal?"Hide":"Reveal"} amounts</button>}
       {legacy ? <>
         <p>This older draft cannot be merged automatically. Export a copy before choosing the saved ledger.</p>
         <button style={S.secondaryBtn} onClick={()=>triggerDownload(new Blob([JSON.stringify({transactions:legacy})]),"local-draft.json")}>Export unmasked draft</button>
@@ -2318,7 +2382,9 @@ function LedgerApp({warning}) {
       {Object.entries(settingErrors).map(([path,e])=>e && <div key={path} role="alert" style={S.errorBar}>
         {path.slice(5)} · {e.message} {e.retry && <button style={S.reviewLink} onClick={e.retry}>Retry</button>}
       </div>)}
-      {error ? <div style={S.errorBar} role="alert">{error}</div> : null}
+      {error ? <div style={S.errorBar} role="alert">{error}
+        {saveError==="conflict" && dirty && <button style={S.reviewLink} onClick={()=>save(transactions)}>Retry</button>}
+      </div> : null}
 
       <Navigation.Provider value={{open,go:goToTab}}>
       {detail && <main style={S.main} key="details">
@@ -2344,8 +2410,6 @@ function LedgerApp({warning}) {
             setMethod={setImportMethod}
             sfRows={importSfRows}
             setSfRows={setImportSfRows}
-            sfFromPending={importSfFromPending}
-            setSfFromPending={setImportSfFromPending}
             selected={importSelected}
             setSelected={setImportSelected}
             fileName={importFileName}
@@ -5842,7 +5906,7 @@ function triggerDownload(blob, filename) {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
 }
 
 // Maps category name → a stable color from CATEGORY_COLORS palette
@@ -7006,9 +7070,21 @@ function Field({ label, children, style }) {
 
 function EditModal({ txn, onClose, onSave, hideValues }) {
   const [reveal,setReveal]=useState(false);
+  useEffect(()=>setReveal(false),[hideValues]);
+  const [returnTo]=useState(()=>document.activeElement);
+  const dialog=useRef(null);
+  useEffect(()=>()=>{if(F.D3)returnTo?.focus?.();},[returnTo]);
   useEffect(()=>{
     if(!F.D3)return;
-    const key=e=>{if(e.key==="Escape")onClose();};
+    const key=e=>{
+      if(e.key==="Escape")onClose();
+      if(e.key!=="Tab")return;
+      const fields=dialog.current?.querySelectorAll("input:not([disabled]),button:not([disabled]),select:not([disabled])");
+      if(!fields?.length)return;
+      const first=fields[0],last=fields[fields.length-1];
+      if(e.shiftKey && document.activeElement===first){e.preventDefault();last.focus();}
+      else if(!e.shiftKey && document.activeElement===last){e.preventDefault();first.focus();}
+    };
     window.addEventListener("keydown",key);
     return ()=>window.removeEventListener("keydown",key);
   },[onClose]);
@@ -7060,7 +7136,7 @@ function EditModal({ txn, onClose, onSave, hideValues }) {
   };
 
   return (
-    <div style={S.modalOverlay} onClick={onClose} role="dialog" aria-modal="true">
+    <div ref={dialog} style={S.modalOverlay} onClick={onClose} role="dialog" aria-label="Edit transaction" aria-modal="true">
       <div style={S.modalCard} onClick={(e) => e.stopPropagation()} aria-label="Edit transaction">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
           <h3 style={{ ...S.sectionTitle, margin: 0 }}>Edit Transaction</h3>
@@ -9585,7 +9661,7 @@ function ImportTransactions({ active, savedAt, update, remove,
   // survives switching tabs instead of resetting every time this component
   // unmounts (Import only renders while its tab is active). See the App()
   // declaration site for the full rationale.
-  method, setMethod, sfRows, setSfRows, sfFromPending, setSfFromPending, selected, setSelected, fileName, setFileName, error, setError, done, setDone,
+  method, setMethod, sfRows, setSfRows, selected, setSelected, fileName, setFileName, error, setError, done, setDone,
 }) {
   // Three methods, in the order they're actually used now: SimpleFin
   // (on-demand/cron pull via api/simplefin-sync.js — the day-to-day path
@@ -9607,7 +9683,6 @@ function ImportTransactions({ active, savedAt, update, remove,
   // SimpleFin-only state: rows come back from the endpoint already shaped
   // like a ledger row (see mapSimpleFinRows below), so they feed the same
   // preview/dedup pipeline as csvRows further down instead of a parallel one.
-  // (sfRows/sfFromPending themselves are now props — see above.)
   const [sfLoading, setSfLoading] = useState(false);
   // Phase 2 (daily cron, v1.49.0): the cron fetches on its own and only
   // queues transactions server-side (household:*:simplefin-pending) — it
@@ -9619,6 +9694,7 @@ function ImportTransactions({ active, savedAt, update, remove,
   const [page,setPage] = useState(0);
   const [uncertainOnly,setUncertainOnly] = useState(false);
   const [pendingError,setPendingError] = useState(false);
+  const activeRequest=useRef(0);
 
   // "Last sync" status shown above the Sync now button (v1.75.0). Deliberately
   // derived from what the client already knows — the sessionStorage SimpleFin
@@ -9649,9 +9725,11 @@ function ImportTransactions({ active, savedAt, update, remove,
   }, [sfStatus.accounts, sfNewThisMonth]);
 
   const refreshSfPendingCount = async () => {
+    const request=++activeRequest.current;
     try {
       const res = await fetch("/api/simplefin-sync?pending=1", { headers: buildAuthHeaders() });
       const data = await res.json().catch(() => ({}));
+      if(request!==activeRequest.current)return;
       setPendingError(!res.ok);
       if (res.ok) {
         setBank(data);
@@ -9676,7 +9754,6 @@ function ImportTransactions({ active, savedAt, update, remove,
     setError("");
     setDone("");
     setSfRows([]);
-    setSfFromPending(false);
   };
 
   // Merchant-memory classifier (Fase 1 of the categorization-memory work),
@@ -9961,11 +10038,12 @@ function ImportTransactions({ active, savedAt, update, remove,
     const toImport = displayRows
       .filter((r) => selected.has(r.id) && matchesImportAccountScope(r))
       .map(({ _dup, _dupState, _dupScore, _dupReasons, _dupMatch, _dupNearMiss, raw, queuedAt, ...t }) => t);
-    onImport(toImport);
-    if (!F.C1 && sfFromPending) {
-      fetch("/api/simplefin-sync?pending=1", { method: "DELETE", headers: buildAuthHeaders() })
-        .then(res=>{if(res.ok)setSfPendingCount(0);}).catch(()=>{});
+    const ids = new Set(transactions.map(t => t.id));
+    if (new Set(toImport.map(t => t.id)).size !== toImport.length || toImport.some(t => ids.has(t.id))) {
+      setError("This batch contains duplicate or previously imported IDs. Deselect those entries to continue.");
+      return;
     }
+    onImport(toImport);
     resetAll();
     setDone(`Added ${toImport.length} to this device. Check save status above.`);
   };
@@ -9979,7 +10057,6 @@ function ImportTransactions({ active, savedAt, update, remove,
     setError("");
     setDone("");
     setSfLoading(true);
-    setSfFromPending(false);
     try {
       const res = await fetch("/api/simplefin-sync", { headers: buildAuthHeaders() });
       const data = await res.json().catch(() => ({}));
@@ -10001,6 +10078,7 @@ function ImportTransactions({ active, savedAt, update, remove,
       // consolidated SimpleFin accounts table / "new accounts" badge read
       // from, so a manual sync surfaces a brand-new account immediately
       // instead of waiting out the cache's TTL.
+      activeRequest.current++;
       setBank(data);
       onSfSynced?.(data.accountBalances, data.errors || []);
       setSfStatus((prev) => ({
@@ -10035,7 +10113,7 @@ function ImportTransactions({ active, savedAt, update, remove,
       if (warnings.length) setError(`Sync warnings: ${warnings.join("; ")}`);
       const mapped = classifySimpleFinRows(data.transactions, accountMap, merchantMemory);
       setSfRows(mapped);
-      setSfFromPending(true);
+      setBank(data);
       setFileName("");
     } catch (err) {
       setError(`Could not reach the pending queue: ${err.message}`);
@@ -10060,7 +10138,7 @@ function ImportTransactions({ active, savedAt, update, remove,
             <button
               key={m.id}
               onClick={() => selectMethod(m.id)}
-              style={{ ...S.segmentedBtn(method === m.id), flex: 1, padding: "9px 0", minHeight: 40, fontSize: 14, textAlign: "center", whiteSpace: "nowrap" }}
+              style={{ ...S.segmentedBtn(method === m.id), flex: 1, padding: "9px 0", minHeight: F.D3 ? 44 : 40, fontSize: 14, textAlign: "center", whiteSpace: "nowrap" }}
             >
               {m.title}
             </button>
@@ -10382,6 +10460,9 @@ function ImportTransactions({ active, savedAt, update, remove,
             );
           })()}
           <div style={S.importActionsBar}>
+            {F.D2 && selectedCount>shown.filter(t=>selected.has(t.id)).length && <div style={{...S.reviewNote,background:"#0b0d10",textAlign:"center",padding:6}}>
+              Includes {selectedCount-shown.filter(t=>selected.has(t.id)).length} selected outside this page
+            </div>}
             <button
               onClick={confirm}
               disabled={selectedCount === 0 || missingRequired.length > 0}
