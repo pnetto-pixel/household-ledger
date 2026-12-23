@@ -9,3 +9,42 @@ export function bankChanges(transactions,bank) {
     return row.bankReview?.version===version ? [] : [{row,fresh,version}];
   });
 }
+
+import {txnFingerprint,merchantForTransaction,buildTransactionMerchantGroups} from './ledger.js';
+
+export function monthIssues(transactions,month,budgets,config,isExpense) {
+  const rows=transactions.filter(t=>t.date?.startsWith(month+'-'));
+  const issues=[];
+  function add(label,list) {if(list.length)issues.push({label,rows:list});}
+  const accounts=new Set(config.accounts);
+  const categories=new Set([...config.expenseCategories,...config.incomeCategories,'Transfer']);
+  add('Check account',rows.filter(t=> !t.account || !accounts.has(t.account)));
+  add('Check category',rows.filter(t=>!categories.has(t.category)||t.category==='Uncategorized'));
+  const seen=new Map();
+  for(const row of rows) {
+    for(const key of [txnFingerprint(row),'id:'+row.id]) seen.set(key,1+(seen.get(key)||0));
+  }
+  add('Possible duplicates',rows.filter(t=>seen.get(txnFingerprint(t))>1 || seen.get('id:'+t.id)>1));
+  const expenses=transactions.filter(isExpense);
+  for(const [name,limit] of Object.entries(budgets)) {
+    const group=rows.filter(t=>isExpense(t)&&t.category===name);
+    if(group.reduce((sum,t)=>sum+t.amount,0)<-limit)add('Over budget · '+name,group);
+  }
+  const merchants=buildTransactionMerchantGroups(expenses,config.merchantOverrides);
+  const monthly=new Map();
+  const last=new Date(month+'-01T00:00:00Z');
+  last.setUTCMonth(last.getUTCMonth()-2);
+  for(const t of expenses){
+    const m=t.date.slice(0,7);
+    if(t.amount>=0||m>month||m<last.toISOString().slice(0,7))continue;
+    const name=merchantForTransaction(t,merchants);
+    if(!monthly.has(name)) monthly.set(name,[]);
+    monthly.get(name).push(t);
+  }
+  for(const [name,list] of monthly){
+    if(list.length!==3 || new Set(list.map(t=>t.date.slice(0,7))).size!==3)continue;
+    const amounts=list.map(t=>-t.amount);
+    if(Math.max(...amounts)<=1.1*Math.min(...amounts))add('Possible recurring · '+name,list);
+  }
+  return issues;
+}

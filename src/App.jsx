@@ -4,6 +4,7 @@ import {settingsClient} from "./settings.js";
 import {changes,replay} from "./drafts.js";
 import ArchivePanel from "./ArchivePanel.jsx";
 import {retentionDays} from "../lib/archive-schema.js";
+import MonthReview from "./MonthReview.jsx";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -849,7 +850,19 @@ export default function App() {
   return <LedgerApp warning={warning} />;
 }
 
+const Navigation = React.createContext(null);
 function LedgerApp({warning}) {
+  const [detail,setDetail]=useState(null);
+  const mainRef=useRef(null);
+  function open(title,rows) {
+    const ids=new Set(rows.map(t=>t.id));
+    setDetail({title,ids,top:mainRef.current.scrollTop});
+  }
+  function closeDetail(){
+    const top=detail?.top||0;
+    setDetail(null);
+    requestAnimationFrame(()=>{if(mainRef.current)mainRef.current.scrollTop=top;});
+  }
   // Session idled out while the app was closed → require the password again
   // before showing anything. Both initializers read the same pre-purge
   // localStorage state; the actual password removal happens in the mount
@@ -876,6 +889,7 @@ function LedgerApp({warning}) {
   // sub-view, while any normal TabBar tap goes back to the plain list.
   const [settingsInitialView, setSettingsInitialView] = useState("list");
   const goToTab = useCallback((next) => {
+    setDetail(null);
     setSettingsInitialView("list");
     setTab(next);
   }, []);
@@ -2306,7 +2320,13 @@ function LedgerApp({warning}) {
       </div>)}
       {error ? <div style={S.errorBar} role="alert">{error}</div> : null}
 
-      <main style={S.main}>
+      <Navigation.Provider value={{open,go:goToTab}}>
+      {detail && <main style={S.main} key="details">
+        <button style={S.reviewLink} onClick={closeDetail}>‹ Back · {detail.title}</button>
+        <Transactions transactions={transactions.filter(t=>detail.ids.has(t.id))} money={money} hideValues={hideValues}
+          isWide={isWide} onDelete={deleteTransaction} onUpdate={updateTransaction} onDeleteSelected={deleteSelected} onUpdateMany={updateMany}/>
+      </main>}
+      <main ref={mainRef} hidden={!!detail} style={S.main}>
         {!loading && (tab==="import" || (F.D1 && visitedImport)) && <div hidden={tab!=="import"}>
           <TabErrorBoundary>
           <ImportTransactions
@@ -2392,6 +2412,7 @@ function LedgerApp({warning}) {
         )}
         </TabErrorBoundary>
       </main>
+      </Navigation.Provider>
 
       <TabBar tab={tab} setTab={goToTab} wide={isWide} settingsBadge={sfNewAccountsCount} />
     </div>
@@ -2955,6 +2976,7 @@ function SingleCategoryFilter({ value, options, setValue, isWide }) {
 // ===========================================================================
 
 function Dashboard({ transactions, money, hideValues, isWide, budgets, config, accountMap, sfBalances, refreshSfBalances, onGoToSettings }) {
+  const {open,go}=React.useContext(Navigation);
   // Default the period to the current month.
   const [year, setYear] = useState(() => todayISO().slice(0, 4));
   const [month, setMonth] = useState(() => todayISO().slice(5, 7));
@@ -3213,6 +3235,14 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
     return `$${(abs / 1000).toFixed(1)}K`;
   };
 
+  if(F.D4 && !transactions.length)return <div style={S.col}>
+    <h2>Start your household ledger</h2>
+    <div style={S.reviewNote}>Sync connected accounts or choose a CSV. Review each entry before saving.</div>
+    <button style={S.primaryBtn} onClick={()=>go("import")}>Import transactions</button>
+    <button style={S.secondaryBtn} onClick={onGoToSettings}>Connected accounts</button>
+  </div>;
+  const drill=cat=>open(cat+" · "+label,periodTxns.filter(t=>t.category===cat &&
+    !isTransfer(cat) && !isIncome(cat) && (cutoffDay===null||t.date.slice(8,10)<=cutoffDay)));
   return (
     <div style={S.col}>
       {/* Hero balance card — shows the SELECTED period */}
@@ -3221,6 +3251,9 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
         <SingleCategoryFilter value={catFilter} options={availableCats} setValue={setCatFilter} isWide={isWide} />
       </div>
 
+      {F.D4 && !periodTxns.length && <div style={S.reviewNote}>No entries in this period.
+        <button style={S.reviewLink} onClick={()=>{setYear("All");setMonth("All");setCatFilter("All");}}>Clear filters</button>
+      </div>}
       <div style={{
         background: "linear-gradient(135deg, rgba(255,255,255,0.07), rgba(255,255,255,0) 45%), linear-gradient(145deg, rgba(22,26,32,0.7) 0%, rgba(27,34,54,0.7) 100%)",
         border: "1px solid rgba(255,255,255,0.08)",
@@ -3239,7 +3272,7 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
         }} />
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
           <div style={{ fontSize: 10, color: "#8b94a3", fontWeight: 600, letterSpacing: 0.8, textTransform: "uppercase" }}>
-            {label}
+            {F.D4?"Net cash flow · ":""}{label}
           </div>
           {monthProgress && (
             <div style={{ fontSize: 11, color: "#636366", whiteSpace: "nowrap" }}>{monthProgress}</div>
@@ -3297,7 +3330,24 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
         </div>
       </div>
 
-      <DailyPaceCard paceData={dashboardPaceData} hideValues={hideValues} fmtK={fmtK} paceView={paceView} setPaceView={setPaceView} />
+      {F.F4 && year!=="All" && month!=="All" && <MonthReview {...{S,month:year+"-"+month,transactions,budgets,config,open,go,hideValues}}
+        headers={buildAuthHeaders} isExpense={t=>!isIncome(t.category)&&!isTransfer(t.category)}/>}
+      <div style={F.D4 && isWide && Object.keys(budgets).length && year!=="All" && month!=="All" ? S.columns : S.col}>
+      <div style={{...S.col,minWidth:0}}><DailyPaceCard paceData={dashboardPaceData} hideValues={hideValues} fmtK={fmtK} paceView={paceView} setPaceView={setPaceView} /></div>
+      <div style={S.col}>
+      {/* Budgets — bullet bars for the selected month (set in Settings) */}
+      {year !== "All" && month !== "All" && (
+        <BudgetsCard drill={drill}
+          budgets={budgets}
+          catExpenses={catExpenses}
+          cutoffDay={cutoffDay}
+          year={year}
+          month={month}
+          money={money}
+          hideValues={hideValues}
+        />
+      )}
+      </div></div>
 
       {/* Category breakdown for the selected period */}
       {year !== "All" && month !== "All" && (
@@ -3334,7 +3384,7 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
                     {/* Name + variation pills, on one line (v1.75.0) */}
                     <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <span style={{ fontSize: 15, color: "#e5e7eb", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {cat}
+                        {F.F3?<button style={{...S.reviewLink,padding:0}} onClick={()=>drill(cat)}>{cat} ›</button>:cat}
                       </span>
                       {/* Both pills are always mounted, labelled, so it's
                           unambiguous which is which. When there's no base to
@@ -3367,18 +3417,7 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
 
       <AccountBalancesCard money={money} hideValues={hideValues} accountTypeOverrides={config?.accountTypeOverrides} accountMap={accountMap} sfBalances={sfBalances} refreshSfBalances={refreshSfBalances} onGoToSettings={onGoToSettings} />
 
-      {/* Budgets — bullet bars for the selected month (set in Settings) */}
-      {year !== "All" && month !== "All" && (
-        <BudgetsCard
-          budgets={budgets}
-          catExpenses={catExpenses}
-          cutoffDay={cutoffDay}
-          year={year}
-          month={month}
-          money={money}
-          hideValues={hideValues}
-        />
-      )}
+
     </div>
   );
 }
@@ -3870,7 +3909,7 @@ function DailyHeatmapCard({ scoped, hideValues, isWide }) {
 // white marker = where spend "should" be at the current day of the month
 // (cutoffDay/daysInMonth — full month for past periods). Green on pace,
 // amber when >10 pts ahead of pace, red when over budget.
-function BudgetsCard({ budgets, catExpenses, cutoffDay, year, month, money, hideValues }) {
+function BudgetsCard({ drill, budgets, catExpenses, cutoffDay, year, month, money, hideValues }) {
   const entries = Object.entries(budgets || {}).filter(([, v]) => Number(v) > 0);
   if (entries.length === 0) return null;
   const spentBy = new Map(catExpenses);
@@ -3895,7 +3934,7 @@ function BudgetsCard({ budgets, catExpenses, cutoffDay, year, month, money, hide
           return (
             <div key={cat}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 5, gap: 8 }}>
-                <span style={{ fontSize: 12, color: "#e5e7eb", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{cat}</span>
+                <span style={{ fontSize: 12, color: "#e5e7eb", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{F.F3?<button style={S.reviewLink} onClick={()=>drill(cat)}>{cat} ›</button>:cat}</span>
                 <span style={{ fontSize: 11, color: over ? "#f87171" : "#8b94a3", whiteSpace: "nowrap" }}>
                   {money(spent)} / {money(budget)}
                   {!hideValues && (
@@ -4943,6 +4982,7 @@ function YearRangeSlider({ years, fromYear, toYear, onFromYear, onToYear, trackS
 }
 
 function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverrides }) {
+  const {go}=React.useContext(Navigation);
   const years = useMemo(() => availableYears(transactions), [transactions]);
 
   // Year-range filter: default to the most recent year of data on open.
@@ -5057,7 +5097,7 @@ function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverri
   }, [scoped, granularity]);
 
   if (transactions.length === 0) {
-    return <Empty>No data to chart yet.</Empty>;
+    return <Empty>No data to chart yet. {F.D4 && <button style={S.reviewLink} onClick={()=>go("import")}>Import transactions</button>}</Empty>;
   }
 
   // fmtK: format value as $X.XXK, respects hideValues. Values under $1K are
@@ -5199,7 +5239,8 @@ function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverri
         <div style={{ marginLeft: "auto", flexShrink: 0 }}>{granularitySwitch}</div>
       </div>
 
-      {scoped.length === 0 ? <Empty>No data for {rangeLabel}.</Empty> : null}
+      {scoped.length === 0 ? <Empty>No data for {rangeLabel}. {F.D4 && <button style={S.reviewLink} onClick={()=>{setCategoryFilter([]);setFromYear("");setToYear("");}}>Clear filters</button>}</Empty> : null}
+      <div style={F.D4 && isWide?S.columns:S.col}>
 
       <div style={{ ...S.card, padding: 0, overflow: "hidden" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px 0" }}>
@@ -5249,6 +5290,7 @@ function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverri
         isWide={isWide}
       />
 
+      </div>
       <CategoryStackedBarCard
         scoped={scoped}
         granularity={granularity}
@@ -5564,6 +5606,7 @@ function ExpensesByMerchantCard({ transactions, years, config, hideValues, isWid
   const [year, setYear] = useState("");
   const [category, setCategory] = useState("All");
   const [expanded, setExpanded] = useState(false);
+  const {open}=React.useContext(Navigation);
   const [editingMerchant, setEditingMerchant] = useState(null);
   const closeMerchantEditor = useCallback(() => setEditingMerchant(null), []);
   const effectiveYear = years.includes(year) ? year : years[0] || "";
@@ -5630,7 +5673,7 @@ function ExpensesByMerchantCard({ transactions, years, config, hideValues, isWid
           isWide={isWide}
         />
       </div>
-      <p style={S.merchantHint}>Select a merchant to edit its group.</p>
+      <p style={S.merchantHint}>Select a merchant to edit its group.{F.F3?" Tap its amount to review entries.":""}</p>
       {bars.length === 0 ? (
         <Empty>No merchant expenses for {effectiveCategory === "All" ? "all categories" : effectiveCategory} in {effectiveYear}.</Empty>
       ) : (
@@ -5647,7 +5690,10 @@ function ExpensesByMerchantCard({ transactions, years, config, hideValues, isWid
               <div style={S.merchantTrack}>
                 <div style={S.merchantBar((value / maxBar) * 100)} />
               </div>
-              <span style={S.merchantAmount}>{hideValues ? "•••••" : usd.format(value)}</span>
+              {F.F3 ? <button style={{...S.reviewLink,...S.merchantAmount,padding:0}} aria-label={"View transactions for "+name} onClick={()=>open(name+" · "+effectiveYear,transactions.filter(t=>
+                !isIncome(t.category)&&!isTransfer(t.category)&&t.date.startsWith(effectiveYear+"-")&&(!isCurrentYear||t.date<=asOf)&&
+                (effectiveCategory==="All"||effectiveCategory===t.category)&&merchantForTransaction(t,merchantGroups)===name
+              ))}>{hideValues?"•••••":usd.format(value)} ›</button> : <span style={S.merchantAmount}>{hideValues ? "•••••" : usd.format(value)}</span>}
               <span
                 style={S.merchantYoy(hideValues ? null : yoy)}
                 title={hideValues ? undefined : `${isCurrentYear ? `Through ${asOf.slice(5)} vs` : "Year over year vs"} ${Number(effectiveYear) - 1}${yoy == null ? ": no prior spending" : `: ${yoy > 0 ? "+" : ""}${yoy.toFixed(1)}%`}`}
@@ -10749,6 +10795,7 @@ const TH_BASE = {
 };
 
 const S = {
+  columns:{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:16},
   reviewLink: {minHeight:44,background:"transparent",border:0,color:"#60a5fa",fontWeight:600,cursor:"pointer",padding:"10px 8px",fontSize:14},
   reviewBlock: {padding:"12px 0",borderTop:"1px solid #303641",fontSize:14,lineHeight:1.6,overflowWrap:"anywhere"},
   reviewNote:{fontSize:13,color:"#a4adbe",lineHeight:1.5},
