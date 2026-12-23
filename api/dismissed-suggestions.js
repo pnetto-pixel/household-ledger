@@ -23,7 +23,7 @@ function dismissedSuggestionsKeyFromAuth(auth) {
 }
 
 // Keep only a deduped array of non-empty trimmed strings.
-function sanitize(list) {
+export function sanitize(list) {
   if (!Array.isArray(list)) return [];
   const seen = new Set();
   const clean = [];

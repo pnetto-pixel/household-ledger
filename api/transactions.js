@@ -45,7 +45,7 @@ import { authenticate } from '../lib/auth.js';
 // completely unsaveable ("OOM command not allowed when used memory >
 // 'maxmemory'"). A week of daily snapshots is still a real safety net and
 // costs a fifth of the memory.
-const SNAPSHOT_RETENTION_DAYS = 7;
+import {retentionDays as SNAPSHOT_RETENTION_DAYS} from '../lib/archive-schema.js';
 const SNAPSHOT_TTL_SECONDS = SNAPSHOT_RETENTION_DAYS * 24 * 60 * 60;
 
 // Lowering the TTL only affects snapshots written from now on — the ones

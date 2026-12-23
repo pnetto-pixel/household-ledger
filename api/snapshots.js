@@ -9,6 +9,9 @@
 // of each UTC day under "<transactionsKey>:snapshot:YYYY-MM-DD" (TTL 30d).
 // This endpoint only lists/reads them for the Settings UI.
 
+import {features as F} from '../lib/features.js';
+import {retentionDays} from '../lib/archive-schema.js';
+import {readArchive,restoreArchive} from '../lib/archive.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -38,6 +41,10 @@ export default async function handler(req, res) {
   }
 
   try {
+    if (F.C5 && req.query?.household==='1'){
+      if(req.method==='GET') return res.status(200).json(await readArchive(redis,baseKey));
+      if(req.method==='PUT') return await restoreArchive(redis,baseKey,req.body,res);
+    }
     if (req.method !== 'GET') {
       return res.status(405).json({ error: 'Method not allowed' });
     }
@@ -72,7 +79,7 @@ export default async function handler(req, res) {
       .map((k) => k.slice(k.lastIndexOf(':') + 1))
       .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
       .sort((a, b) => (a < b ? 1 : -1));
-    return res.status(200).json({ snapshots });
+    return res.status(200).json({ snapshots, retentionDays });
   } catch (err) {
     console.error('snapshots handler error:', err);
     return res.status(500).json({ error: err.message });

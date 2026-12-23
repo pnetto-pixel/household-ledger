@@ -21,7 +21,7 @@ function ckCategoryMapKeyFromAuth(auth) {
 
 // Keep only string keys (CK category tokens) mapped to non-empty trimmed
 // string values (ledger category names).
-function sanitize(map) {
+export function sanitize(map) {
   const out = {};
   if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
   for (const [token, dest] of Object.entries(map)) {

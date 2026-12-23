@@ -59,7 +59,7 @@ const LIST_KEYS = ['accounts', 'expenseCategories', 'incomeCategories', 'ignored
 const ACCOUNT_TYPE_VALUES = new Set(['checking', 'savings', 'credit', 'other', 'depository']);
 
 // Keep only the known list fields, each a deduped array of non-empty strings.
-function sanitize(config) {
+export function sanitize(config) {
   const out = {};
   for (const key of LIST_KEYS) {
     const arr = config?.[key];

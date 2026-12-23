@@ -2,6 +2,8 @@ import { features as F } from "../lib/features.js";
 import {BankReview} from "./BankReview.jsx";
 import {settingsClient} from "./settings.js";
 import {changes,replay} from "./drafts.js";
+import ArchivePanel from "./ArchivePanel.jsx";
+import {retentionDays} from "../lib/archive-schema.js";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -1890,9 +1892,13 @@ function LedgerApp({warning}) {
   // is currently loaded. Saves immediately (not debounced) since this is an
   // explicit, already-confirmed destructive action.
   const restoreTransactions = useCallback(
-    (next) => {
-      setTransactions(next);
-      save(next);
+    async (next) => {
+      if (saveInFlightRef.current || dirtyRef.current || !navigator.onLine)throw Error("Save or reconnect first.");
+      const res=await fetch("/api/transactions",{method:"PUT",headers:buildAuthHeaders(),body:JSON.stringify({
+        transactions:next,expectedSavedAt:savedAtRef.current
+      })});
+      if(!res.ok)throw Error("Restore failed. Reload before retrying.");
+      location.reload();
     },
     [save]
   );
@@ -2374,7 +2380,7 @@ function LedgerApp({warning}) {
             onDeleteCategory={deleteCategory}
             onReorderAccounts={reorderAccounts}
             onReorderCategories={reorderCategories}
-            onRestoreTransactions={restoreTransactions}
+            backupBlocked={dirty || saving || !!saveError || Object.values(settingErrors).some(Boolean)} onRestoreTransactions={restoreTransactions}
             budgets={budgets}
             onSaveBudgets={saveBudgets}
             settingsBadge={sfNewAccountsCount}
@@ -8151,7 +8157,9 @@ function SuggestedRulesSection({ suggestedFragments, suggestedTokens, suggestedC
 // flow — the restored array goes through PUT /api/transactions, so
 // optimistic concurrency and server-side validation still apply. Restore
 // requires a 2-click confirm (same pattern as ManagedRow's delete).
-function SnapshotsSection({ onRestore }) {
+function SnapshotsSection({ onRestore, transactions, blocked }) {
+  const [retention,setRetention]=useState(retentionDays);
+  const [snapshot,setSnapshot]=useState(null);
   const [snapshots, setSnapshots] = useState(null); // null = not loaded yet
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -8165,6 +8173,7 @@ function SnapshotsSection({ onRestore }) {
       const res = await fetch("/api/snapshots", { headers: buildAuthHeaders() });
       if (!res.ok) throw new Error(`Load failed (${res.status})`);
       const data = await res.json();
+      setRetention(data.retentionDays || retentionDays);
       setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : []);
     } catch (err) {
       setError(err.message || "Failed to load snapshots");
@@ -8200,7 +8209,8 @@ function SnapshotsSection({ onRestore }) {
       if (!Array.isArray(data.transactions) || data.transactions.length === 0) {
         throw new Error("Snapshot is empty — not restoring");
       }
-      onRestore(data.transactions);
+      if(F.C5){setSnapshot(data);return;}
+      if(window.confirm("Replace with "+data.transactions.length+" entries from "+data.savedAt+"?")) await onRestore(data.transactions);
     } catch (err) {
       setError(err.message || "Restore failed");
     } finally {
@@ -8215,11 +8225,12 @@ function SnapshotsSection({ onRestore }) {
         {snapshots && snapshots.length ? <span style={{ fontSize: 11, color: "#8b94a3" }}>{snapshots.length}</span> : null}
       </div>
       <div style={{ fontSize: 11, color: "#8b94a3", marginBottom: 10 }}>
-        Automatic safety copies: the first save of each day stores an
-        immutable snapshot (kept for 30 days). Restoring replaces the current
-        ledger with that day's first state — your current data is still
-        recoverable from today's snapshot.
+        Up to {retention} days. The first successful snapshot each UTC day excludes later edits. Restoring can replace your current transactions.
       </div>
+      {snapshot && <div style={S.card} key={snapshot.savedAt}>
+        {F.C4 && <p>{new Date(snapshot.savedAt).toLocaleString()} · {snapshot.transactions.length} entries</p>}
+        <ArchivePanel {...{S,transactions,blocked,snapshot}} headers={buildAuthHeaders} download={triggerDownload}/>
+      </div>}
       {loading && <div style={{ fontSize: 12, color: "#8b94a3" }}>Loading…</div>}
       {error && <div style={{ fontSize: 12, color: "#f87171", marginBottom: 8 }}>{error}</div>}
       {snapshots && snapshots.length === 0 && !loading && (
@@ -8361,7 +8372,7 @@ function SettingsTab({ hideValues,
   onAddAccount, onRenameAccount, onDeleteAccount,
   onAddCategory, onRenameCategory, onDeleteCategory,
   onReorderAccounts, onReorderCategories,
-  onRestoreTransactions,
+  backupBlocked, onRestoreTransactions,
   budgets, onSaveBudgets,
   settingsBadge = 0, onLogout, initialView = "list",
 }) {
@@ -8588,9 +8599,10 @@ function SettingsTab({ hideValues,
           />
         );
       case "backup":
+        if(F.C5)return <ArchivePanel S={S} headers={buildAuthHeaders} download={triggerDownload} transactions={transactions} blocked={backupBlocked}/>;
         return <DataBackupSection transactions={transactions} onRestore={onRestoreTransactions} />;
       case "snapshots":
-        return <SnapshotsSection onRestore={onRestoreTransactions} />;
+        return <SnapshotsSection transactions={transactions} blocked={backupBlocked} onRestore={onRestoreTransactions} />;
       default:
         return null;
     }
@@ -8705,7 +8717,7 @@ function DataBackupSection({ transactions, onRestore }) {
         `This replaces all ${transactions.length} transaction${transactions.length === 1 ? "" : "s"} currently loaded.`
       );
       if (!confirmed) return;
-      onRestore(rows);
+      await onRestore(rows);
       setImportStatus({ kind: "ok", text: `Restored ${rows.length} transaction${rows.length === 1 ? "" : "s"}.` });
     } catch (err) {
       setImportStatus({ kind: "error", text: err.message || "Could not read this file." });

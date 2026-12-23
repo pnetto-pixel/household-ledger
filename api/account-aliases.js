@@ -20,7 +20,7 @@ function accountAliasesKeyFromAuth(auth) {
 
 // Keep only string keys mapped to deduped arrays of non-empty trimmed
 // lowercase fragment strings.
-function sanitize(aliases) {
+export function sanitize(aliases) {
   const out = {};
   if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases)) return out;
   for (const [account, frags] of Object.entries(aliases)) {

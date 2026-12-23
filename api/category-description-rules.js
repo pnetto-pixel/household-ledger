@@ -47,7 +47,7 @@ function keyFromAuth(auth) {
 // non-empty providerPattern). Both are only persisted when present/meaningful,
 // and stay unrelated to a plain destinationCategory === "Transfer" rule
 // above — that direction (into Transfer) never needed this escape hatch.
-function sanitize(rules) {
+export function sanitize(rules) {
   const out = [];
   if (!Array.isArray(rules)) return out;
   let n = 0;
