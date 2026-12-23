@@ -1,3 +1,4 @@
+import { features as F } from "../lib/features.js";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -581,9 +582,9 @@ const usd0 = new Intl.NumberFormat("en-US", {
 // opaque, server-issued session token minted at login instead.
 
 function buildAuthHeaders() {
-  const headers = { "Content-Type": "application/json" };
+  const headers = { "Content-Type": "application/json", "X-Ledger": "1" };
   const token = localStorage.getItem("household_session");
-  if (token) headers["x-session-token"] = token;
+  if (token && token !== "cookie") headers["x-session-token"] = token;
   return headers;
 }
 
@@ -610,6 +611,7 @@ function readSfBalancesCache() {
 }
 
 function writeSfBalancesCache(accountBalances, warning = null) {
+  if (!localStorage.getItem("household_session")) return;
   try {
     sessionStorage.setItem(
       SF_BALANCES_CACHE_KEY,
@@ -810,7 +812,39 @@ class TabErrorBoundary extends React.Component {
 // App
 // ===========================================================================
 
+function signOutDevice() {
+  const headers = buildAuthHeaders();
+  sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
+  localStorage.removeItem("household_session");
+  if (F.S1 || F.S3) {
+    sessionStorage.setItem("logoutWarning","Locked locally. Server sign-out not confirmed.");
+    fetch("/api/config?logout=1",{method:"POST",headers,keepalive:true}).then(res=>{
+      if (res.ok) {
+        sessionStorage.removeItem("logoutWarning");
+        window.dispatchEvent(new Event("signed-out"));
+      }
+    }).catch(()=>{});
+  }
+}
+
 export default function App() {
+  const [warning,setWarning] = useState(() => sessionStorage.getItem("logoutWarning"));
+  useEffect(() => {
+    const update=()=>setWarning(sessionStorage.getItem("logoutWarning"));
+    function sync(e) {
+      if (F.S1 && (e.key === "household_session" || !e.key) && !localStorage.getItem("household_session")) {
+        sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
+        location.reload();
+      }
+    }
+    window.addEventListener("storage",sync);
+    window.addEventListener("signed-out",update);
+    return ()=>{window.removeEventListener("storage",sync);window.removeEventListener("signed-out",update);};
+  },[]);
+  return <LedgerApp warning={warning} />;
+}
+
+function LedgerApp({warning}) {
   // Session idled out while the app was closed → require the password again
   // before showing anything. Both initializers read the same pre-purge
   // localStorage state; the actual password removal happens in the mount
@@ -824,7 +858,7 @@ export default function App() {
     () => !!localStorage.getItem("household_session") && idleExpired()
   );
   useEffect(() => {
-    if (idleLocked && !authed) localStorage.removeItem("household_session");
+    if (idleLocked && !authed && localStorage.getItem("household_session")) signOutDevice();
   }, []); // mount only — boot-time purge of an expired session's password
   const [transactions, setTransactions] = useState([]);
   const [tab, setTab] = useState("home");
@@ -1111,6 +1145,7 @@ export default function App() {
   const lastSaveShapeRef = useRef("");
 
   const save = useCallback(async function saveSerialized(next, { keepalive = false } = {}) {
+    if (!localStorage.getItem("household_session")) return;
     if (!navigator.onLine) {
       setSaveError("offline");
       return;
@@ -1294,7 +1329,7 @@ export default function App() {
   useEffect(() => {
     const flush = () => {
       if (!navigator.onLine) return;
-      if (dirtyRef.current) {
+      if (dirtyRef.current && localStorage.getItem("household_session")) {
         if (debounceRef.current) clearTimeout(debounceRef.current);
         save(transactionsRef.current, { keepalive: true });
       }
@@ -1344,7 +1379,7 @@ export default function App() {
   // the lock and is restored/saved after the next login (same path as an
   // offline close).
   const lockForIdle = useCallback(() => {
-    localStorage.removeItem("household_session");
+    signOutDevice();
     setIdleLocked(true);
     setAuthed(false);
     setTransactions([]);
@@ -2121,7 +2156,7 @@ export default function App() {
   }, []);
 
   const logout = useCallback(() => {
-    localStorage.removeItem("household_session");
+    signOutDevice();
     setAuthed(false);
     setTransactions([]);
   }, []);
@@ -2133,9 +2168,10 @@ export default function App() {
   if (!authed) {
     return (
       <Login
-        notice={idleLocked ? "Signed out after 30 minutes of inactivity." : ""}
+        notice={warning || (idleLocked ? "Signed out after 30 minutes of inactivity." : "")}
         onAuthed={() => {
           touchLastActive();
+          if (F.S1) { location.reload(); return; }
           setIdleLocked(false);
           setAuthed(true);
         }}
@@ -2289,12 +2325,13 @@ function Login({ onAuthed, notice = "" }) {
     try {
       const res = await fetch("/api/config?googleLogin=1", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAuthHeaders(),
         body: JSON.stringify({ credential: response.credential }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.token) {
-        localStorage.setItem("household_session", data.token);
+      if (res.ok && (data.signedIn || data.token)) {
+        localStorage.setItem("household_session", data.signedIn ? "cookie" : data.token);
+        sessionStorage.removeItem("logoutWarning");
         onAuthed();
       } else {
         setErr(data.error || `Sign-in failed (${res.status})`);

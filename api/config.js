@@ -13,7 +13,8 @@
 // padrão usado por api/simplefin-sync.js?pending=1.
 
 import { getRedis } from '../lib/redis.js';
-import { authenticate, loginWithGoogle } from '../lib/auth.js';
+import { features as F } from '../lib/features.js';
+import { authenticate, loginWithGoogle, logout, sessionCookie, trustedRequest } from '../lib/auth.js';
 import { sanitizeMerchantOverrides } from '../src/ledger.js';
 
 function configKeyFromAuth(auth) {
@@ -95,11 +96,23 @@ function sanitize(config) {
 }
 
 export default async function handler(req, res) {
+  if (req.method === 'POST' && !trustedRequest(req)) return res.status(403).json({error:'Request refused'});
+  if (req.method === 'POST' && req.query?.logout === '1') {
+    try {
+      await logout(req);
+      res.setHeader('Set-Cookie',sessionCookie(''));
+      return res.status(200).json({ok:true});
+    } catch { return res.status(503).json({error:'Sign-out not confirmed'}); }
+  }
   if (req.method === 'POST' && req.query?.googleLogin === '1') {
     try {
       const result = await loginWithGoogle(req);
       if (!result.ok) {
         return res.status(result.status).json({ error: result.error });
+      }
+      if (F.S3) {
+        res.setHeader('Set-Cookie', sessionCookie(result.token));
+        return res.status(200).json({signedIn:true});
       }
       return res.status(200).json({ token: result.token, email: result.email });
     } catch (err) {
