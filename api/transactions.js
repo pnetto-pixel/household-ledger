@@ -234,6 +234,7 @@ export default async function handler(req, res) {
         transactions: transactions || [],
         savedAt,
         method: auth.method,
+        draftScope:auth.draftScope,
         email: auth.email,
         admin: auth.admin,
       });

@@ -1,6 +1,7 @@
 import { features as F } from "../lib/features.js";
 import {BankReview} from "./BankReview.jsx";
 import {settingsClient} from "./settings.js";
+import {changes,replay} from "./drafts.js";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -896,6 +897,26 @@ function LedgerApp({warning}) {
   // scheduled for save once scheduleSave exists (see effect below).
   const importIds = useRef(new Set());
   const pendingRestoreRef = useRef(null);
+  const scope=useRef("");
+  const [recovery,setRecovery]=useState(null);
+  const [diskError,setDiskError]=useState(false);
+  const draftRef=useRef(null);
+  const persistDraft=useCallback((next)=>{
+    if(!scope.current)return;
+    try{
+      const draft={ops:changes(baseTransactionsRef.current,next),importIds:[...importIds.current],at:Date.now()};
+      localStorage.setItem(scope.current,JSON.stringify(draft));
+      draftRef.current=next;
+      setDiskError(false);
+    }catch{setDiskError(true);}
+  },[]);
+  const completeDraft=useCallback((next)=>{
+    if(!F.C3){clearPendingSave();return;}
+    if(draftRef.current===next){
+      try {localStorage.removeItem(scope.current);}catch{}
+      draftRef.current=null;
+    }else if(draftRef.current)persistDraft(draftRef.current);
+  },[persistDraft]);
   const [dirty, setDirty] = useState(false);
   const [saveError, setSaveError] = useState(null);
 
@@ -1011,6 +1032,29 @@ function LedgerApp({warning}) {
 
       // Restore a pending save from a previous session (offline close /
       // failed save), but only if the server hasn't moved since it was based.
+      if(silent && (dirtyRef.current || saveInFlightRef.current))return;
+      if (F.C3) {
+        const prefix=PENDING_SAVE_KEY+":"+(data.draftScope||"local")+":";
+        scope.current=prefix+CLIENT_ID;
+        let key;
+        try {key=Object.keys(localStorage).find(k=>k.startsWith(prefix));}catch{setDiskError(true);}
+        if(key && !silent) {
+          scope.current=key;
+          const draft=JSON.parse(localStorage.getItem(key));
+          const result=replay(draft.ops,serverTxns);
+          if(result.conflicts.length) setRecovery({draft,server:serverTxns,choices:{}});
+          else if(JSON.stringify(result.rows)!==JSON.stringify(serverTxns)){
+            importIds.current=new Set(draft.importIds);
+            pendingRestoreRef.current=result.rows;
+            setTransactions(result.rows);
+            setError("Recovered unsaved changes. Saving…");
+          }else{localStorage.removeItem(key);setTransactions(serverTxns);}
+          setSavedAt(serverSavedAt);
+          loadedRef.current=true;
+          lastLoadAtRef.current=Date.now();
+          return;
+        }
+      }
       const pending = readPendingSave();
       if (pending && (pending.baseSavedAt || null) === serverSavedAt) {
         // Repair rows the server would reject before re-queueing the save.
@@ -1029,11 +1073,13 @@ function LedgerApp({warning}) {
         );
       } else {
         if (pending) {
-          clearPendingSave();
+          if(F.C3 && JSON.stringify(pending.transactions)!==JSON.stringify(serverTxns)) {
+            setRecovery({legacy:pending.transactions,server:serverTxns});
+          } else clearPendingSave();
           // A pending copy identical to the server's data means its save DID
           // land and only the response was lost (iOS suspends the page right
           // after the keepalive flush) — nothing was discarded, stay quiet.
-          if (JSON.stringify(pending.transactions) !== JSON.stringify(serverTxns)) {
+          if (!F.C3 && JSON.stringify(pending.transactions) !== JSON.stringify(serverTxns)) {
             setError(
               "Unsaved changes from a previous session were discarded because the ledger was updated elsewhere."
             );
@@ -1093,6 +1139,16 @@ function LedgerApp({warning}) {
         const data = await res.json();
         const serverTxns = Array.isArray(data.transactions) ? data.transactions : [];
         const serverSavedAt = data.savedAt || null;
+        if(F.C3) {
+          const draft={ops:changes(baseTransactionsRef.current,localNext),importIds:[...importIds.current]};
+          if(replay(draft.ops,serverTxns).conflicts.length) {
+            setRecovery({draft,server:serverTxns,choices:{}});
+            baseTransactionsRef.current=serverTxns;
+            savedAtRef.current=serverSavedAt;
+            setSavedAt(serverSavedAt);
+            return {ok:true};
+          }
+        }
         const merged = mergeTransactions(
           baseTransactionsRef.current || [],
           localNext,
@@ -1120,7 +1176,7 @@ function LedgerApp({warning}) {
         savedAtRef.current = at;
         setSavedAt(at);
         setTransactions(merged);
-        clearPendingSave();
+        completeDraft(localNext);
         setSaveError(null);
         setError("Changes from another device were merged with yours.");
         return { ok: true };
@@ -1212,7 +1268,7 @@ function LedgerApp({warning}) {
         // path rebuilds state from the server.
         const localNext = queuedSaveRef.current ? queuedSaveRef.current.next : next;
         queuedSaveRef.current = null;
-        clearPendingSave();
+        if(!F.C3)clearPendingSave();
         const mergeResult = await tryMergeSave(localNext);
         if (mergeResult.ok) return;
         // Fallback with field diagnostics: the 409 body carries the stored
@@ -1248,7 +1304,8 @@ function LedgerApp({warning}) {
       baseTransactionsRef.current = next;
       savedAtRef.current = at;
       setSavedAt(at);
-      clearPendingSave();
+      completeDraft(next);
+      if(F.C3)clearPendingSave();
       cancelSaveRetry();
       setSaveError(null);
       setError(data.queueWarning ? "Saved. Pending list will be refreshed on the next sync." : "");
@@ -1307,7 +1364,7 @@ function LedgerApp({warning}) {
       cancelSaveRetry();
       // Mirror the pending array to localStorage so it survives closing the
       // app before the save lands (offline, crash, failed PUT).
-      writePendingSave(next, savedAtRef.current);
+      if(F.C3)persistDraft(next);else writePendingSave(next, savedAtRef.current);
       if (debounceRef.current) clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => save(next), 800);
     },
@@ -2193,8 +2250,35 @@ function LedgerApp({warning}) {
     );
   }
 
+  if(recovery){
+    const {draft,server,choices,legacy}=recovery;
+    const result=legacy?null:replay(draft.ops,server,choices);
+    const conflict=result?.conflicts[0];
+    const finish=(rows)=>{
+      setRecovery(null);
+      setTransactions(rows);
+      if(draft) importIds.current=new Set(draft.importIds);
+      scheduleSave(rows);
+    };
+    const describe=t=>t?[t.date,t.description,t.account,t.category,money(t.amount)].join(" · "):"Deleted";
+    return <div style={{...S.app,maxWidth:560,padding:20,overflow:"auto"}}>
+      <h2>Recover changes</h2>
+      {legacy ? <>
+        <p>This older draft cannot be merged automatically. Export a copy before choosing the saved ledger.</p>
+        <button style={S.secondaryBtn} onClick={()=>triggerDownload(new Blob([JSON.stringify({transactions:legacy})]),"local-draft.json")}>Export unmasked draft</button>
+        <button style={S.reviewLink} onClick={()=>{if(confirm("Discard this old draft?")){clearPendingSave();setRecovery(null);}}}>Keep server version</button>
+      </> : conflict ? <>
+        <p>{result.conflicts.length} conflicting entries. Choose a version for this entry.</p>
+        {["local","remote"].map(key=><button key={key} style={{...S.secondaryBtn,whiteSpace:"normal"}} onClick={()=>setRecovery({...recovery,choices:{...choices,[conflict.id]:key}})}>
+          {key==="local"?"This device":"Server"} · {describe(key==="local"?conflict.after:conflict.now)}
+        </button>)}
+      </> : <button style={S.primaryBtn} onClick={()=>finish(result.rows)}>Save reviewed changes</button>}
+    </div>;
+  }
+
   return (
     <div style={{ ...S.app, maxWidth: shellWidth }}>
+      {diskError && <div role="alert" style={S.errorBar}>Local storage unavailable. Keep this page open until saved.</div>}
       <Header
         hideValues={hideValues}
         onToggleHide={toggleHide}
@@ -11053,9 +11137,8 @@ const S = {
     background: "#12161c",
   },
   importStatusFilterBtn: (active) => ({
-    minHeight:F.D3?44:undefined,
     flex: 1,
-    minHeight: 30,
+    minHeight: F.D3?44:30,
     padding: "4px 10px",
     border: "none",
     borderRadius: 7,
