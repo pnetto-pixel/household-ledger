@@ -1,7 +1,7 @@
 // api/category-description-rules.js
 // GET: { rules: [ { id, matchField, pattern, destinationCategory, providerPattern?, allowTransferOverride? } ], savedAt }
 // PUT { rules: [...] }: { ok, savedAt, rules }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/ck-category-map.js / api/apple-daily-cash-rule.js but with the
@@ -20,6 +20,7 @@
 // enforces this asymmetry (into Transfer is always allowed, out of Transfer
 // requires the override).
 
+import { putSettings } from '../lib/settings.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -46,7 +47,7 @@ function keyFromAuth(auth) {
 // non-empty providerPattern). Both are only persisted when present/meaningful,
 // and stay unrelated to a plain destinationCategory === "Transfer" rule
 // above — that direction (into Transfer) never needed this escape hatch.
-function sanitize(rules) {
+export function sanitize(rules) {
   const out = [];
   if (!Array.isArray(rules)) return out;
   let n = 0;
@@ -87,7 +88,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -118,13 +119,15 @@ export default async function handler(req, res) {
       const clean = sanitize(rules);
       const savedAt = new Date().toISOString();
       const payload = JSON.stringify({ rules: clean, savedAt });
-      await redis.set(storageKey, payload);
+      if (!await putSettings(redis,storageKey,payload,req.body.expectedSavedAt)) {
+        return res.status(409).json({error:'Settings changed on another device'});
+      }
       return res.status(200).json({ ok: true, savedAt, rules: clean });
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('category-description-rules handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('category-description-rules handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

@@ -1,12 +1,13 @@
 // api/account-map.js
 // GET: { map: { [accountURN]: "Friendly Account" }, savedAt }
 // PUT { map: {...} }: { ok, savedAt }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/budgets.js but with the ":accountmap" suffix.
 // "portfolio:<scope>:<hash>:holdings" -> "household:<scope>:<hash>:accountmap"
 
+import { putSettings } from '../lib/settings.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -32,7 +33,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -62,13 +63,15 @@ export default async function handler(req, res) {
       }
       const savedAt = new Date().toISOString();
       const payload = JSON.stringify({ map, savedAt });
-      await redis.set(storageKey, payload);
+      if (!await putSettings(redis,storageKey,payload,req.body.expectedSavedAt)) {
+        return res.status(409).json({error:'Settings changed on another device'});
+      }
       return res.status(200).json({ ok: true, savedAt });
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('account-map handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('account-map handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

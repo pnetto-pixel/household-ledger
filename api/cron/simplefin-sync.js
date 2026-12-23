@@ -12,19 +12,18 @@
 // Auth: Vercel Cron Jobs send `Authorization: Bearer <CRON_SECRET>`
 // automatically when the CRON_SECRET env var is configured on the project
 // (https://vercel.com/docs/cron-jobs/manage-cron-jobs#securing-cron-jobs).
-// This is a single-tenant app (one household, one APP_PASSWORD), so instead
-// of a human x-app-password header we derive the one-and-only storage key
-// straight from process.env.APP_PASSWORD via the same passwordStorageKey()
-// used everywhere else.
+// One household. Share the same namespace derivation as interactive requests.
 
 import { getRedis } from '../../lib/redis.js';
-import { passwordStorageKey } from '../../lib/auth.js';
+import { features as F } from '../../lib/features.js';
+import { updateQueue, logSync } from '../../lib/sync-state.js';
+import { householdStorageKey, passwordStorageKey } from '../../lib/auth.js';
 import { fetchBankTransactions } from '../../lib/bank-sync.js';
 
 function pendingKeyFromAppPassword() {
   const pwd = process.env.APP_PASSWORD;
-  if (!pwd) return null;
-  const storageKey = passwordStorageKey(pwd); // "portfolio:pwd:<hash>:holdings"
+  if (!F.E2 && !pwd) return null;
+  const storageKey = F.E2 ? householdStorageKey() : passwordStorageKey(pwd); // "portfolio:pwd:<hash>:holdings"
   const householdKey = storageKey
     .replace(/^portfolio:/, 'household:')
     .replace(/:holdings$/, ':transactions');
@@ -36,8 +35,8 @@ function pendingKeyFromAppPassword() {
 // configKeyFromAuth / api/simplefin-sync.js's configKeyFromAuth.
 function configKeyFromAppPassword() {
   const pwd = process.env.APP_PASSWORD;
-  if (!pwd) return null;
-  const storageKey = passwordStorageKey(pwd);
+  if (!F.E2 && !pwd) return null;
+  const storageKey = F.E2 ? householdStorageKey() : passwordStorageKey(pwd);
   return storageKey
     .replace(/^portfolio:/, 'household:')
     .replace(/:holdings$/, ':config');
@@ -80,47 +79,28 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   const ignoredPatterns = await loadIgnoredPatterns(redis);
   const result = await fetchBankTransactions(redis, pendingKey.replace(/:simplefin-pending$/, ''), ignoredPatterns);
+  await logSync(redis,pendingKey,'Scheduled',result.providers);
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error });
   }
 
-  let existingPending = [];
+  let stats;
   try {
-    const raw = await redis.get(pendingKey);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed?.transactions)) existingPending = parsed.transactions;
-    }
-  } catch (err) {
-    console.error('simplefin-pending read failed:', err.message);
-  }
-
-  // Append-only merge: only transactions whose id isn't already queued get
-  // added. This does NOT check the already-persisted ledger (that would
-  // require the client's account-map/category pipeline, which lives on the
-  // client) — at minimum it guarantees the cron never queues the same
-  // pending item twice across daily runs.
-  existingPending = existingPending.filter(t => t.source !== 'plaid');
-  const existingIds = new Set(existingPending.map((t) => t.id));
-  const newOnes = result.transactions.filter((t) => t.source !== 'plaid' && !existingIds.has(t.id));
-  const merged = existingPending.concat(newOnes);
-
-  try {
-    await redis.set(pendingKey, JSON.stringify({ transactions: merged, lastFetchAt: new Date().toISOString() }));
-  } catch (err) {
-    return res.status(503).json({ error: `Failed to write pending queue: ${err.message}` });
+    stats = await updateQueue(redis,pendingKey,result.transactions);
+  } catch {
+    return res.status(503).json({error:'Pending queue unavailable'});
   }
 
   return res.status(200).json({
     ok: true,
     fetched: result.transactions.length,
-    added: newOnes.length,
-    pendingTotal: merged.length,
+    added: stats.added,
+    pendingTotal: stats.total,
     errors: result.errors,
   });
 }

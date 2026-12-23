@@ -8,18 +8,15 @@
 ## Stack
 React 18 + Vite (front) · recharts (gráficos) · papaparse (CSV) ·
 lucide-react (ícones) · funções serverless Vercel (`/api/*`) · Redis via
-`ioredis` · Auth via Google Identity Services (login único troca o ID token
-do Google por uma sessão opaca de 30 dias no Redis, enviada depois via
-header `x-session-token`; `lib/auth.js`; reinstated na v1.55.0 — havia sido
-removida na v1.30.0, ver `household-ledger.md`). `APP_PASSWORD`/
-`HOUSEHOLD_ID` seguem lidos só para derivar a `storageKey` compartilhada;
-não autenticam mais nada. Auto-lock de cliente após 30 min de inatividade
-(v1.45.0): o token de sessão sai do `localStorage` (`household_session`) e o
-login volta; timestamp `household_last_active` compartilhado entre abas.
+`ioredis` · Auth via Google Identity Services com
+cookie opaco HttpOnly/Secure/SameSite=Lax e Redis. 30 minutos de inatividade
+e 30 dias de validade máxima. ALLOWED_EMAILS é obrigatória no servidor.
+Preservar APP_PASSWORD/HOUSEHOLD_ID para manter o namespace compartilhado.
+Consulte ROLLBACK.md para os controles de implantação da v1.82.0.
 
 ## Estrutura
-- `src/App.jsx` — app inteiro, monolito single-file (5 tabs), organizado em
-  seções com comentários `// ===`.
+- `src/App.jsx` — componente principal com cinco abas. Os módulos em `src/`
+  separam backup, revisão bancária e mensal, rascunhos e configurações.
 - `api/transactions.js`, `api/budgets.js`, `api/account-map.js`,
   `api/account-aliases.js`, `api/config.js` (dobra `POST ?googleLogin=1`),
   `api/ck-category-map.js`, `api/category-description-rules.js`,
@@ -73,8 +70,8 @@ login volta; timestamp `household_last_active` compartilhado entre abas.
   `household:...:transactions`). Snapshots diários aditivos em
   `household:*:transactions:snapshot:YYYY-MM-DD` (TTL 7d — reduzido de 30d
   na v1.56.5 após um incidente de `maxmemory` no Redis; `sweepOldSnapshots`
-  varre explicitamente snapshots gravados sob o TTL antigo; nunca lidos pelo
-  app). Meta de concorrência em `household:*:transactions:meta` (v1.47.1,
+  varre explicitamente snapshots gravados sob o TTL antigo; consultados em
+  Settings). Meta de concorrência em `household:*:transactions:meta` (v1.47.1,
   string `savedAt|clientId` — o CAS Lua NÃO decodifica o blob JSON; cjson
   rejeita surrogates sem par que o JS aceita, o que já travou um ledger em
   409 eterno). PUT sanitiza surrogates sem par (→ U+FFFD) antes de gravar.
@@ -82,11 +79,11 @@ login volta; timestamp `household_last_active` compartilhado entre abas.
   `household:*:transactions:plaid-venmo` guarda cursor, transações da fonte e
   saldos; lease Redis impede commits concorrentes, e cursor/snapshot são
   gravados juntos. Cache de fetch de 60s; não grava o ledger. GET pending
-  combina esse snapshot reutilizável com a fila SimpleFin legada; DELETE
-  pending limpa só a fila SimpleFin. Pendentes bancárias não vão à prévia.
+  combina esse snapshot reutilizável com a fila SimpleFin. O servidor remove da fila
+  apenas IDs já salvos no ledger. Pendentes bancárias não vão à prévia.
   Correções/remoções atualizam o snapshot (até 2000 ids removidos retidos),
-  mas lançamentos já importados exigem revisão manual: categorias e dados
-  salvos são preservados. Não duplicar histórico bruto no ledger/snapshots.
+  e Import permite revisar as divergências com confirmação explícita.
+  Preservar categorias manuais e o campo opcional bankReview. Não duplicar histórico bruto no ledger/snapshots.
 - Headers custom chegam lowercase no Node.
 
 ## Constraints de implementação
@@ -144,7 +141,7 @@ compartilhada, não autentica mais ninguém), `SIMPLEFIN_ACCESS_URL`
 `api/cron/simplefin-sync.js`; sem ela o endpoint sempre responde 401).
 Login Google (reinstated v1.55.0): `GOOGLE_CLIENT_ID` (server, valida `aud`
 do ID token), `VITE_GOOGLE_CLIENT_ID` (client, id do botão), `ALLOWED_EMAILS`
-(opcional, default cobre os 2 emails da casa).
+(obrigatória, lista separada por vírgulas, somente no servidor).
 
 Venmo via Plaid (v1.76.0, somente servidor): `PLAID_CLIENT_ID`,
 `PLAID_SECRET`, `PLAID_ENV=production`, `PLAID_VENMO_ACCESS_TOKEN` (token do

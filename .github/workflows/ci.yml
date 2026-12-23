@@ -8,6 +8,11 @@ on:
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 16384:6379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,3 +22,10 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - run: node tools/check-redis.js 16384
+      - name: Test browser workflows with synthetic data
+        run: |
+          python -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install playwright==1.56.0
+          "$RUNNER_TEMP/browser/bin/playwright" install --with-deps chromium
+          "$RUNNER_TEMP/browser/bin/python" tools/check-browser.py dist

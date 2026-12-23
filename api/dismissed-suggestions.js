@@ -1,7 +1,7 @@
 // api/dismissed-suggestions.js
 // GET: { dismissed: ["frag:...", "tok:...", "manual:...", ...], savedAt }
 // PUT { dismissed: [...] }: { ok, savedAt, dismissed }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/account-aliases.js but with the ":dismissedsuggestions" suffix.
@@ -11,6 +11,7 @@
 // dismissed, so dismissals survive tab switches / reloads / other devices
 // instead of resetting on every remount (see household-ledger.md changelog).
 
+import { putSettings } from '../lib/settings.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -22,7 +23,7 @@ function dismissedSuggestionsKeyFromAuth(auth) {
 }
 
 // Keep only a deduped array of non-empty trimmed strings.
-function sanitize(list) {
+export function sanitize(list) {
   if (!Array.isArray(list)) return [];
   const seen = new Set();
   const clean = [];
@@ -51,7 +52,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -82,13 +83,15 @@ export default async function handler(req, res) {
       const clean = sanitize(dismissed);
       const savedAt = new Date().toISOString();
       const payload = JSON.stringify({ dismissed: clean, savedAt });
-      await redis.set(storageKey, payload);
+      if (!await putSettings(redis,storageKey,payload,req.body.expectedSavedAt)) {
+        return res.status(409).json({error:'Settings changed on another device'});
+      }
       return res.status(200).json({ ok: true, savedAt, dismissed: clean });
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('dismissed-suggestions handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('dismissed-suggestions handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

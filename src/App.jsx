@@ -1,3 +1,10 @@
+import { features as F } from "../lib/features.js";
+import {BankReview} from "./BankReview.jsx";
+import {settingsClient} from "./settings.js";
+import {changes,replay} from "./drafts.js";
+import ArchivePanel from "./ArchivePanel.jsx";
+import {retentionDays} from "../lib/archive-schema.js";
+import MonthReview from "./MonthReview.jsx";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -581,9 +588,9 @@ const usd0 = new Intl.NumberFormat("en-US", {
 // opaque, server-issued session token minted at login instead.
 
 function buildAuthHeaders() {
-  const headers = { "Content-Type": "application/json" };
+  const headers = { "Content-Type": "application/json", "X-Ledger": "1" };
   const token = localStorage.getItem("household_session");
-  if (token) headers["x-session-token"] = token;
+  if (!F.S3 && token && token !== "cookie") headers["x-session-token"] = token;
   return headers;
 }
 
@@ -610,6 +617,7 @@ function readSfBalancesCache() {
 }
 
 function writeSfBalancesCache(accountBalances, warning = null) {
+  if (!localStorage.getItem("household_session")) return;
   try {
     sessionStorage.setItem(
       SF_BALANCES_CACHE_KEY,
@@ -631,7 +639,7 @@ async function loadSfBalances({ force = false } = {}) {
     }
   }
   try {
-    const res = await fetch("/api/simplefin-sync", { headers: buildAuthHeaders() });
+    const res = await fetch(F.S4 || F.F1 ? "/api/simplefin-sync?balances=1" : "/api/simplefin-sync", { headers: buildAuthHeaders() });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -719,7 +727,7 @@ function idleExpired() {
 // path, so the pending copy is discarded with a notice instead).
 
 // Single source for the version shown in the header and in diagnostics.
-const APP_VERSION = "v1.81.0";
+const APP_VERSION = "v1.82.0";
 
 const PENDING_SAVE_KEY = "household_pending_save";
 
@@ -810,7 +818,55 @@ class TabErrorBoundary extends React.Component {
 // App
 // ===========================================================================
 
+function signOutDevice() {
+  const headers = buildAuthHeaders();
+  sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
+  localStorage.removeItem("household_session");
+  if (F.S1 || F.S3) {
+    sessionStorage.setItem("logoutWarning","Locked locally. Server sign-out not confirmed.");
+    window.dispatchEvent(new Event("signed-out"));
+    fetch("/api/config?logout=1",{method:"POST",headers,keepalive:true}).then(res=>{
+      if (res.ok) {
+        sessionStorage.removeItem("logoutWarning");
+        window.dispatchEvent(new Event("signed-out"));
+      }
+    }).catch(()=>{});
+  }
+}
+
 export default function App() {
+  const [warning,setWarning] = useState(() => sessionStorage.getItem("logoutWarning"));
+  const [sessionGeneration,setSessionGeneration]=useState(0);
+  useEffect(() => {
+    const update=()=>setWarning(sessionStorage.getItem("logoutWarning"));
+    function sync(e) {
+      if (F.S1 && (e.key === "household_session" || !e.key) && !localStorage.getItem("household_session")) {
+        sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
+        location.reload();
+      }
+    }
+    const locked=()=>{update();setSessionGeneration(v=>v+1);};
+    window.addEventListener("locked",locked);
+    window.addEventListener("storage",sync);
+    window.addEventListener("signed-out",update);
+    return ()=>{window.removeEventListener("locked",locked);window.removeEventListener("storage",sync);window.removeEventListener("signed-out",update);};
+  },[]);
+  return <LedgerApp key={sessionGeneration} warning={warning} />;
+}
+
+const Navigation = React.createContext(null);
+function LedgerApp({warning}) {
+  const [detail,setDetail]=useState(null);
+  const mainRef=useRef(null);
+  function open(title,rows) {
+    const ids=new Set(rows.map(t=>t.id));
+    setDetail({title,ids,top:mainRef.current.scrollTop});
+  }
+  function closeDetail(){
+    const top=detail?.top||0;
+    setDetail(null);
+    requestAnimationFrame(()=>{if(mainRef.current)mainRef.current.scrollTop=top;});
+  }
   // Session idled out while the app was closed → require the password again
   // before showing anything. Both initializers read the same pre-purge
   // localStorage state; the actual password removal happens in the mount
@@ -824,10 +880,13 @@ export default function App() {
     () => !!localStorage.getItem("household_session") && idleExpired()
   );
   useEffect(() => {
-    if (idleLocked && !authed) localStorage.removeItem("household_session");
+    if (idleLocked && !authed && localStorage.getItem("household_session")) signOutDevice();
   }, []); // mount only — boot-time purge of an expired session's password
   const [transactions, setTransactions] = useState([]);
   const [tab, setTab] = useState("home");
+  useLayoutEffect(()=>{ if(mainRef.current) mainRef.current.scrollTop=0; },[tab]);
+  const [visitedImport, setVisitedImport] = useState(false);
+  useEffect(()=>{if(tab==="import")setVisitedImport(true);},[tab]);
   // Which Settings screen the tab opens on. The Settings tab is a grouped
   // list with sub-views (v1.75.0) whose state lives inside SettingsTab and is
   // reset by TabErrorBoundary's `key={tab}` remount; this lets Home's
@@ -835,6 +894,7 @@ export default function App() {
   // sub-view, while any normal TabBar tap goes back to the plain list.
   const [settingsInitialView, setSettingsInitialView] = useState("list");
   const goToTab = useCallback((next) => {
+    setDetail(null);
     setSettingsInitialView("list");
     setTab(next);
   }, []);
@@ -845,6 +905,13 @@ export default function App() {
   const [hideValues, setHideValues] = useState(
     () => localStorage.getItem("household_hide") === "1"
   );
+  useEffect(()=>{
+    const change=e=>{if(F.S2 && e.key==="household_hide")setHideValues(e.newValue==="1");};
+    window.addEventListener("storage",change);
+    return ()=>window.removeEventListener("storage",change);
+  },[]);
+  const [settingErrors,setSettingErrors]=useState({});
+  const settingsRequest=useMemo(()=>settingsClient((path,e)=>setSettingErrors(current=>({...current,[path]:e}))),[]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -854,7 +921,35 @@ export default function App() {
   const debounceRef = useRef(null);
   // Pending transactions restored from localStorage by load(), waiting to be
   // scheduled for save once scheduleSave exists (see effect below).
+  const importIds = useRef(new Set());
   const pendingRestoreRef = useRef(null);
+  const scope=useRef("");
+  const [recovery,setRecovery]=useState(null);
+  const recoveryOpen=useRef(false);
+  useLayoutEffect(()=>{recoveryOpen.current=!!recovery;},[recovery]);
+  const [diskError,setDiskError]=useState(false);
+  const [recoverReveal,setRecoverReveal]=useState(false);
+  const draftSource=useRef(null);
+  const draftRef=useRef(null);
+  const persistDraft=useCallback((next)=>{
+    if(!scope.current)return;
+    try{
+      const draft={ops:changes(baseTransactionsRef.current,next),importIds:[...importIds.current],at:Date.now()};
+      localStorage.setItem(scope.current,JSON.stringify(draft));
+      const old=draftSource.current;
+      if(old && old.key!==scope.current && localStorage.getItem(old.key)===old.text) localStorage.removeItem(old.key);
+      draftSource.current=null;
+      draftRef.current=next;
+      setDiskError(false);
+    }catch{setDiskError(true);}
+  },[]);
+  const completeDraft=useCallback((next)=>{
+    if(!F.C3){clearPendingSave();return;}
+    if(draftRef.current===next){
+      try {localStorage.removeItem(scope.current);}catch{}
+      draftRef.current=null;
+    }else if(draftRef.current)persistDraft(draftRef.current);
+  },[persistDraft]);
   const [dirty, setDirty] = useState(false);
   const [saveError, setSaveError] = useState(null);
 
@@ -925,11 +1020,17 @@ export default function App() {
   // out of scope here, not worth persisting.
   const [importMethod, setImportMethod] = useState("sf");
   const [importSfRows, setImportSfRows] = useState([]);
-  const [importSfFromPending, setImportSfFromPending] = useState(false);
   const [importSelected, setImportSelected] = useState(() => new Set());
   const [importFileName, setImportFileName] = useState("");
   const [importError, setImportError] = useState("");
   const [importDone, setImportDone] = useState("");
+
+  function confirmImport(rows) {
+    if(!importIds.current.size)return;
+    let count=0;
+    for(const row of rows)if(importIds.current.delete(row.id))count++;
+    if(count>0)setImportDone(`Saved ${count} imported entries.`);
+  }
 
   // Format a money value, respecting the global eye toggle.
   const money = useCallback(
@@ -955,6 +1056,7 @@ export default function App() {
       });
       if (res.status === 401 || res.status === 403) {
         setAuthed(false);
+        sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
         localStorage.removeItem("household_session");
         setError("Authentication required.");
         return;
@@ -966,11 +1068,39 @@ export default function App() {
       const data = await res.json();
       const serverTxns = Array.isArray(data.transactions) ? data.transactions : [];
       const serverSavedAt = data.savedAt || null;
+      if(silent && (dirtyRef.current || saveInFlightRef.current || recoveryOpen.current))return;
       baseTransactionsRef.current = serverTxns;
 
       // Restore a pending save from a previous session (offline close /
       // failed save), but only if the server hasn't moved since it was based.
-      const pending = readPendingSave();
+      if (F.C3) {
+        const prefix=PENDING_SAVE_KEY+":"+(data.draftScope||"local")+":";
+        scope.current=prefix+CLIENT_ID;
+        let key;
+        try {key=Object.keys(localStorage).find(k=>k.startsWith(prefix));}catch{setDiskError(true);}
+        if(key && !silent) {
+          const text=localStorage.getItem(key);
+          draftSource.current={key,text};
+          const draft=JSON.parse(text);
+          if(!Array.isArray(draft?.ops))throw Error("Could not read the local draft. Preserve browser storage for recovery.");
+          const result=replay(draft.ops,serverTxns);
+          if(result.conflicts.length) setRecovery({draft,server:serverTxns,choices:{}});
+          else if(JSON.stringify(result.rows)!==JSON.stringify(serverTxns)){
+            importIds.current=new Set(draft.importIds);
+            pendingRestoreRef.current=result.rows;
+            setTransactions(result.rows);
+            setError("Recovered unsaved changes. Saving…");
+          }else{
+            if(localStorage.getItem(key)===text)localStorage.removeItem(key);
+            setTransactions(serverTxns);
+          }
+          setSavedAt(serverSavedAt);
+          loadedRef.current=true;
+          lastLoadAtRef.current=Date.now();
+          return;
+        }
+      }
+      const pending = silent ? null : readPendingSave();
       if (pending && (pending.baseSavedAt || null) === serverSavedAt) {
         // Repair rows the server would reject before re-queueing the save.
         // Without this a single malformed row (e.g. a synced transaction that
@@ -988,11 +1118,13 @@ export default function App() {
         );
       } else {
         if (pending) {
-          clearPendingSave();
+          if(F.C3 && JSON.stringify(pending.transactions)!==JSON.stringify(serverTxns)) {
+            setRecovery({legacy:pending.transactions,server:serverTxns});
+          } else clearPendingSave();
           // A pending copy identical to the server's data means its save DID
           // land and only the response was lost (iOS suspends the page right
           // after the keepalive flush) — nothing was discarded, stay quiet.
-          if (JSON.stringify(pending.transactions) !== JSON.stringify(serverTxns)) {
+          if (!F.C3 && JSON.stringify(pending.transactions) !== JSON.stringify(serverTxns)) {
             setError(
               "Unsaved changes from a previous session were discarded because the ledger was updated elsewhere."
             );
@@ -1052,6 +1184,21 @@ export default function App() {
         const data = await res.json();
         const serverTxns = Array.isArray(data.transactions) ? data.transactions : [];
         const serverSavedAt = data.savedAt || null;
+        if(F.C3) {
+          if(draftRef.current && draftRef.current!==localNext){
+            localNext=draftRef.current;
+            clearTimeout(debounceRef.current);
+            queuedSaveRef.current=null;
+          }
+          const draft={ops:changes(baseTransactionsRef.current,localNext),importIds:[...importIds.current]};
+          if(replay(draft.ops,serverTxns).conflicts.length) {
+            setRecovery({draft,server:serverTxns,choices:{}});
+            baseTransactionsRef.current=serverTxns;
+            savedAtRef.current=serverSavedAt;
+            setSavedAt(serverSavedAt);
+            return {ok:true};
+          }
+        }
         const merged = mergeTransactions(
           baseTransactionsRef.current || [],
           localNext,
@@ -1062,6 +1209,7 @@ export default function App() {
           headers: buildAuthHeaders(),
           body: JSON.stringify({
             transactions: merged,
+            importIds: [...importIds.current],
             expectedSavedAt: serverSavedAt,
             clientId: CLIENT_ID,
           }),
@@ -1073,11 +1221,20 @@ export default function App() {
         }
         const j = await putRes.json();
         const at = j.savedAt || new Date().toISOString();
+        confirmImport(merged);
         baseTransactionsRef.current = merged;
         savedAtRef.current = at;
         setSavedAt(at);
-        setTransactions(merged);
-        clearPendingSave();
+        if(F.C3 && draftRef.current && draftRef.current!==localNext){
+          const newer=mergeTransactions(localNext,draftRef.current,merged);
+          clearTimeout(debounceRef.current);
+          queuedSaveRef.current={next:newer};
+          setTransactions(newer);
+          persistDraft(newer);
+        }else{
+          setTransactions(merged);
+          completeDraft(localNext);
+        }
         setSaveError(null);
         setError("Changes from another device were merged with yours.");
         return { ok: true };
@@ -1111,6 +1268,7 @@ export default function App() {
   const lastSaveShapeRef = useRef("");
 
   const save = useCallback(async function saveSerialized(next, { keepalive = false } = {}) {
+    if (!localStorage.getItem("household_session") || recoveryOpen.current) return;
     if (!navigator.onLine) {
       setSaveError("offline");
       return;
@@ -1125,6 +1283,7 @@ export default function App() {
     try {
       const body = JSON.stringify({
         transactions: next,
+        importIds: [...importIds.current],
         expectedSavedAt: savedAtRef.current,
         clientId: CLIENT_ID,
       });
@@ -1153,6 +1312,7 @@ export default function App() {
         // Wrong/rotated password — re-authenticating is the only fix. A
         // queued save would just hit the same wall; drop it.
         queuedSaveRef.current = null;
+        sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
         localStorage.removeItem("household_session");
         setAuthed(false);
         return;
@@ -1165,11 +1325,18 @@ export default function App() {
         // old server-wins reload, telling the user to redo the change. The
         // pending mirror and queue are stale either way — the merge/load
         // path rebuilds state from the server.
-        const localNext = queuedSaveRef.current ? queuedSaveRef.current.next : next;
+        const localNext = F.C3 && draftRef.current ? draftRef.current : queuedSaveRef.current ? queuedSaveRef.current.next : next;
+        if(F.C3)clearTimeout(debounceRef.current);
         queuedSaveRef.current = null;
-        clearPendingSave();
+        if(!F.C3)clearPendingSave();
         const mergeResult = await tryMergeSave(localNext);
         if (mergeResult.ok) return;
+        if(F.C3){
+          setDirty(true);
+          setSaveError("conflict");
+          setError("Conflict unresolved. Your local changes are still pending. Retry online.");
+          return;
+        }
         // Fallback with field diagnostics: the 409 body carries the stored
         // savedAt + clientId of whoever wrote last — showing them (plus this
         // device's id and why the merge failed) turns a recurring conflict
@@ -1199,13 +1366,16 @@ export default function App() {
       }
       const data = await res.json();
       const at = data.savedAt || new Date().toISOString();
+      confirmImport(next);
       baseTransactionsRef.current = next;
       savedAtRef.current = at;
       setSavedAt(at);
-      clearPendingSave();
+      completeDraft(next);
+      if(F.C3)clearPendingSave();
       cancelSaveRetry();
       setSaveError(null);
-      setError("");
+      setError(data.queueWarning ? "Saved. Pending list will be refreshed on the next sync." : "");
+      return true;
     } catch (err) {
       // The write did NOT land — mark the ledger dirty again so the
       // online-retry and pagehide/visibilitychange flush paths pick it up.
@@ -1260,7 +1430,7 @@ export default function App() {
       cancelSaveRetry();
       // Mirror the pending array to localStorage so it survives closing the
       // app before the save lands (offline, crash, failed PUT).
-      writePendingSave(next, savedAtRef.current);
+      if(F.C3)persistDraft(next);else writePendingSave(next, savedAtRef.current);
       if (debounceRef.current) clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => save(next), 800);
     },
@@ -1294,7 +1464,7 @@ export default function App() {
   useEffect(() => {
     const flush = () => {
       if (!navigator.onLine) return;
-      if (dirtyRef.current) {
+      if (!recovery && dirtyRef.current && localStorage.getItem("household_session")) {
         if (debounceRef.current) clearTimeout(debounceRef.current);
         save(transactionsRef.current, { keepalive: true });
       }
@@ -1310,7 +1480,7 @@ export default function App() {
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("beforeunload", flush);
     };
-  }, [save]);
+  }, [save,recovery]);
 
   // ---- Resync on return ----------------------------------------------------
   // The common iPhone flow is: leave the ledger, run the CK bookmarklet in
@@ -1322,7 +1492,7 @@ export default function App() {
   // unsaved locally (dirty/in-flight saves own the state) and throttled to
   // once per 10s.
   useEffect(() => {
-    if (!authed) return;
+    if (!authed || recovery) return;
     const onVisibleResync = () => {
       if (document.visibilityState !== "visible") return;
       if (!loadedRef.current) return;
@@ -1336,7 +1506,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibleResync);
       window.removeEventListener("focus", onVisibleResync);
     };
-  }, [authed, load]);
+  }, [authed, load,recovery]);
 
   // ---- Idle auto-lock ------------------------------------------------------
   // Drop the stored password after IDLE_LOGOUT_MS without interaction. The
@@ -1344,7 +1514,7 @@ export default function App() {
   // the lock and is restored/saved after the next login (same path as an
   // offline close).
   const lockForIdle = useCallback(() => {
-    localStorage.removeItem("household_session");
+    signOutDevice();
     setIdleLocked(true);
     setAuthed(false);
     setTransactions([]);
@@ -1356,8 +1526,20 @@ export default function App() {
     // Throttle the localStorage write: interaction bursts (scrolling,
     // typing) refresh the timestamp at most every 30s.
     let lastTouch = Date.now();
+    let lastSessionCheck=lastTouch;
     const touch = () => {
+      if(idleExpired()){lockForIdle();return;}
       const now = Date.now();
+      if (F.S3 && now-lastSessionCheck>600000 && !idleExpired()) {
+        lastSessionCheck=now;
+        fetch("/api/config?active=1",{headers:buildAuthHeaders()}).then(res=>{
+          if(res.status===401 || res.status===403){
+            localStorage.removeItem("household_session");
+            sessionStorage.removeItem(SF_BALANCES_CACHE_KEY);
+            window.dispatchEvent(new Event("locked"));
+          }
+        }).catch(()=>{});
+      }
       if (now - lastTouch > 30000) {
         lastTouch = now;
         touchLastActive();
@@ -1388,16 +1570,16 @@ export default function App() {
   // Retry the save when connectivity comes back — the offline banner promises
   // "changes will sync when reconnected", this is what actually does it.
   useEffect(() => {
-    if (isOnline && dirtyRef.current) {
+    if (authed && !recovery && isOnline && dirtyRef.current) {
       if (debounceRef.current) clearTimeout(debounceRef.current);
       save(transactionsRef.current);
     }
-  }, [isOnline, save]);
+  }, [isOnline, save,authed,recovery]);
 
   // ---- Account map load / save ---------------------------------------------
   const loadAccountMap = useCallback(async () => {
     try {
-      const res = await fetch("/api/account-map", {
+      const res = await settingsRequest("/api/account-map", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1412,7 +1594,7 @@ export default function App() {
   const saveAccountMap = useCallback(async (next) => {
     setAccountMap(next);
     try {
-      await fetch("/api/account-map", {
+      await settingsRequest("/api/account-map", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ map: next }),
@@ -1431,7 +1613,7 @@ export default function App() {
 
   const loadAccountAliases = useCallback(async () => {
     try {
-      const res = await fetch("/api/account-aliases", {
+      const res = await settingsRequest("/api/account-aliases", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1457,7 +1639,7 @@ export default function App() {
     (nextAliasesObj) => {
       applyAliasConfig(nextAliasesObj);
       setAccountAliases(currentAliasConfig());
-      fetch("/api/account-aliases", {
+      settingsRequest("/api/account-aliases", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ aliases: nextAliasesObj }),
@@ -1490,7 +1672,7 @@ export default function App() {
 
   const loadDismissedSuggestions = useCallback(async () => {
     try {
-      const res = await fetch("/api/dismissed-suggestions", {
+      const res = await settingsRequest("/api/dismissed-suggestions", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1511,7 +1693,7 @@ export default function App() {
     setDismissedSuggestions((prev) => {
       if (prev.includes(key)) return prev;
       const next = [...prev, key];
-      fetch("/api/dismissed-suggestions", {
+      settingsRequest("/api/dismissed-suggestions", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ dismissed: next }),
@@ -1528,7 +1710,7 @@ export default function App() {
 
   const loadBudgets = useCallback(async () => {
     try {
-      const res = await fetch("/api/budgets", {
+      const res = await settingsRequest("/api/budgets", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1544,22 +1726,23 @@ export default function App() {
     if (authed) loadBudgets();
   }, [authed, loadBudgets]);
 
-  // Optimistic local update + persist the full map.
-  const saveBudgets = useCallback((next) => {
-    setBudgets(next);
-    fetch("/api/budgets", {
-      method: "PUT",
-      headers: buildAuthHeaders(),
-      body: JSON.stringify({ budgets: next }),
-    }).catch(() => {});
-  }, []);
+  const saveBudgets = useCallback(async (next) => {
+    try {
+      const res=await settingsRequest("/api/budgets", {
+        method:"PUT", headers:buildAuthHeaders(), body:JSON.stringify({budgets:next}),
+      });
+      if(!res.ok)return false;
+      setBudgets(next);
+      return true;
+    } catch {return false;}
+  }, [settingsRequest]);
 
   // ---- CK category map load / save ------------------------------------------
   const [ckCategoryMap, setCkCategoryMap] = useState(() => currentCkCategoryMapConfig());
 
   const loadCkCategoryMap = useCallback(async () => {
     try {
-      const res = await fetch("/api/ck-category-map", {
+      const res = await settingsRequest("/api/ck-category-map", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1584,7 +1767,7 @@ export default function App() {
   const saveCkCategoryMap = useCallback((nextMapObj) => {
     applyCkCategoryMapConfig(nextMapObj);
     setCkCategoryMap(currentCkCategoryMapConfig());
-    return fetch("/api/ck-category-map", {
+    return settingsRequest("/api/ck-category-map", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ map: nextMapObj }),
@@ -1608,7 +1791,7 @@ export default function App() {
   // migrated rules array so the caller can apply it.
   const migrateAppleDailyCashRule = useCallback(async (currentRules) => {
     try {
-      const res = await fetch("/api/apple-daily-cash-rule", {
+      const res = await settingsRequest("/api/apple-daily-cash-rule", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1662,7 +1845,7 @@ export default function App() {
       if (!created.length) {
         // Nothing new to create, but the legacy rule is still populated — blank
         // it out so we never re-check on future loads.
-        fetch("/api/apple-daily-cash-rule", {
+        settingsRequest("/api/apple-daily-cash-rule", {
           method: "PUT",
           headers: buildAuthHeaders(),
           body: JSON.stringify({ rule: { providerPattern: "", keywords: [], destinationCategory: "" } }),
@@ -1671,13 +1854,13 @@ export default function App() {
       }
 
       const merged = [...created, ...(currentRules || [])];
-      // Persist the merged rules and the "migrated" marker.
-      fetch("/api/category-description-rules", {
+      // Only retire the old rule after a confirmed save.
+      await settingsRequest("/api/category-description-rules", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ rules: merged }),
-      }).catch(() => {});
-      fetch("/api/apple-daily-cash-rule", {
+      });
+      settingsRequest("/api/apple-daily-cash-rule", {
         method: "PUT",
         headers: buildAuthHeaders(),
         body: JSON.stringify({ rule: { providerPattern: "", keywords: [], destinationCategory: "" } }),
@@ -1690,7 +1873,7 @@ export default function App() {
 
   const loadCategoryDescriptionRules = useCallback(async () => {
     try {
-      const res = await fetch("/api/category-description-rules", {
+      const res = await settingsRequest("/api/category-description-rules", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1724,7 +1907,7 @@ export default function App() {
     );
     applyCategoryDescriptionRulesConfig(clean);
     setCategoryDescriptionRules(currentCategoryDescriptionRulesConfig());
-    return fetch("/api/category-description-rules", {
+    return settingsRequest("/api/category-description-rules", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ rules: clean }),
@@ -1734,7 +1917,7 @@ export default function App() {
   // ---- Config (accounts + categories) load / save --------------------------
   const loadConfig = useCallback(async () => {
     try {
-      const res = await fetch("/api/config", {
+      const res = await settingsRequest("/api/config", {
         method: "GET",
         headers: buildAuthHeaders(),
       });
@@ -1754,7 +1937,7 @@ export default function App() {
     const next = { ...currentConfig(), ...patch };
     applyConfig(next);
     setConfig(currentConfig());
-    fetch("/api/config", {
+    settingsRequest("/api/config", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ config: next }),
@@ -1765,7 +1948,7 @@ export default function App() {
   // Keep the editor open on failure so a correction is never silently lost.
   const saveMerchantOverrides = useCallback(async (overrides) => {
     const next = { ...currentConfig(), merchantOverrides: sanitizeMerchantOverrides(overrides) };
-    const res = await fetch("/api/config", {
+    const res = await settingsRequest("/api/config", {
       method: "PUT",
       headers: buildAuthHeaders(),
       body: JSON.stringify({ config: next }),
@@ -1785,15 +1968,20 @@ export default function App() {
   // is currently loaded. Saves immediately (not debounced) since this is an
   // explicit, already-confirmed destructive action.
   const restoreTransactions = useCallback(
-    (next) => {
-      setTransactions(next);
-      save(next);
+    async (next) => {
+      if (saveInFlightRef.current || dirtyRef.current || !navigator.onLine)throw Error("Save or reconnect first.");
+      const res=await fetch("/api/transactions",{method:"PUT",headers:buildAuthHeaders(),body:JSON.stringify({
+        transactions:next,expectedSavedAt:savedAtRef.current
+      })});
+      if(!res.ok)throw Error("Restore failed. Reload before retrying.");
+      location.reload();
     },
     [save]
   );
 
   const addTransactions = useCallback(
     (rows) => {
+      rows.forEach(t=>importIds.current.add(t.id));
       setTransactions((prev) => {
         const next = [...rows, ...prev];
         scheduleSave(next);
@@ -1941,7 +2129,7 @@ export default function App() {
         if (v === oldName) { am[k] = nn; ch = true; } else am[k] = v;
       }
       if (ch) {
-        fetch("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
+        settingsRequest("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
         return am;
       }
       return prevMap;
@@ -1978,7 +2166,7 @@ export default function App() {
         am[k] = v;
       }
       if (!ch) return prevMap;
-      fetch("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
+      settingsRequest("/api/account-map", { method: "PUT", headers: buildAuthHeaders(), body: JSON.stringify({ map: am }) }).catch(() => {});
       return am;
     });
     const aliasesObj = currentAliasConfig();
@@ -2121,7 +2309,8 @@ export default function App() {
   }, []);
 
   const logout = useCallback(() => {
-    localStorage.removeItem("household_session");
+    signOutDevice();
+    window.dispatchEvent(new Event("locked"));
     setAuthed(false);
     setTransactions([]);
   }, []);
@@ -2133,9 +2322,10 @@ export default function App() {
   if (!authed) {
     return (
       <Login
-        notice={idleLocked ? "Signed out after 30 minutes of inactivity." : ""}
+        notice={warning || (idleLocked ? "Signed out after 30 minutes of inactivity." : "")}
         onAuthed={() => {
           touchLastActive();
+          if (F.S1) { location.reload(); return; }
           setIdleLocked(false);
           setAuthed(true);
         }}
@@ -2143,8 +2333,36 @@ export default function App() {
     );
   }
 
+  if(recovery){
+    const {draft,server,choices,legacy}=recovery;
+    const result=legacy?null:replay(draft.ops,server,choices);
+    const conflict=result?.conflicts[0];
+    const finish=(rows)=>{
+      setRecovery(null);
+      setTransactions(rows);
+      if(draft) importIds.current=new Set(draft.importIds);
+      scheduleSave(rows);
+    };
+    const describe=t=>t?[t.date,t.description,t.account,t.category,recoverReveal?usd.format(t.amount):money(t.amount)].join(" · "):"Deleted";
+    return <div style={{...S.app,maxWidth:560,padding:20,overflow:"auto"}}>
+      <h2>Recover changes</h2>
+      {hideValues && <button style={S.reviewLink} onClick={()=>setRecoverReveal(v=>!v)}>{recoverReveal?"Hide":"Reveal"} amounts</button>}
+      {legacy ? <>
+        <p>This older draft cannot be merged automatically. Export a copy before choosing the saved ledger.</p>
+        <button style={S.secondaryBtn} onClick={()=>triggerDownload(new Blob([JSON.stringify({transactions:legacy})]),"local-draft.json")}>Export unmasked draft</button>
+        <button style={S.reviewLink} onClick={()=>{if(confirm("Discard this old draft?")){clearPendingSave();setRecovery(null);}}}>Keep server version</button>
+      </> : conflict ? <>
+        <p>{result.conflicts.length} conflicting entries. Choose a version for this entry.</p>
+        {["local","remote"].map(key=><button key={key} style={{...S.secondaryBtn,whiteSpace:"normal"}} onClick={()=>setRecovery({...recovery,choices:{...choices,[conflict.id]:key}})}>
+          {key==="local"?"This device":"Server"} · {describe(key==="local"?conflict.after:conflict.now)}
+        </button>)}
+      </> : <button style={S.primaryBtn} onClick={()=>finish(result.rows)}>Save reviewed changes</button>}
+    </div>;
+  }
+
   return (
     <div style={{ ...S.app, maxWidth: shellWidth }}>
+      {diskError && <div role="alert" style={S.errorBar}>Local storage unavailable. Keep this page open until saved.</div>}
       <Header
         hideValues={hideValues}
         onToggleHide={toggleHide}
@@ -2161,28 +2379,24 @@ export default function App() {
         </div>
       )}
 
-      {error ? <div style={S.errorBar}>{error}</div> : null}
+      {Object.entries(settingErrors).map(([path,e])=>e && <div key={path} role="alert" style={S.errorBar}>
+        {path.slice(5)} · {e.message} {e.retry && <button style={S.reviewLink} onClick={e.retry}>Retry</button>}
+      </div>)}
+      {error ? <div style={S.errorBar} role="alert">{error}
+        {saveError==="conflict" && dirty && <button style={S.reviewLink} onClick={()=>save(transactions)}>Retry</button>}
+      </div> : null}
 
-      <main style={S.main}>
-        <TabErrorBoundary key={tab}>
-        {loading ? (
-          <div style={S.center}>Loading…</div>
-        ) : tab === "home" ? (
-          <Dashboard transactions={transactions} money={money} hideValues={hideValues} isWide={isWide} budgets={budgets} config={config} accountMap={accountMap} sfBalances={sfBalances} refreshSfBalances={refreshSfBalances} onGoToSettings={goToSimplefinSettings} />
-        ) : tab === "transactions" ? (
-          <Transactions
-            transactions={transactions}
-            money={money}
-            hideValues={hideValues}
-            isWide={isWide}
-            onDelete={deleteTransaction}
-            onUpdate={updateTransaction}
-            onDeleteSelected={deleteSelected}
-            onUpdateMany={updateMany}
-          />
-        ) : tab === "import" ? (
+      <Navigation.Provider value={{open,go:goToTab}}>
+      {detail && <main style={S.main} key="details">
+        <button style={S.reviewLink} onClick={closeDetail}>‹ Back · {detail.title}</button>
+        <Transactions transactions={transactions.filter(t=>detail.ids.has(t.id))} money={money} hideValues={hideValues}
+          isWide={isWide} onDelete={deleteTransaction} onUpdate={updateTransaction} onDeleteSelected={deleteSelected} onUpdateMany={updateMany}/>
+      </main>}
+      <main ref={mainRef} hidden={!!detail} style={S.main}>
+        {!loading && loadedRef.current && (tab==="import" || (F.D1 && visitedImport)) && <div hidden={tab!=="import"}>
+          <TabErrorBoundary>
           <ImportTransactions
-            onImport={addTransactions}
+            active={tab==="import"} savedAt={savedAt} update={updateTransaction} remove={deleteTransaction} onImport={addTransactions}
             accountMap={accountMap}
             config={config}
             transactions={transactions}
@@ -2196,8 +2410,6 @@ export default function App() {
             setMethod={setImportMethod}
             sfRows={importSfRows}
             setSfRows={setImportSfRows}
-            sfFromPending={importSfFromPending}
-            setSfFromPending={setImportSfFromPending}
             selected={importSelected}
             setSelected={setImportSelected}
             fileName={importFileName}
@@ -2207,8 +2419,28 @@ export default function App() {
             done={importDone}
             setDone={setImportDone}
           />
-        ) : tab === "settings" ? (
-          <SettingsTab
+          </TabErrorBoundary>
+        </div>}
+        <TabErrorBoundary key={tab}>
+        {loading ? (
+          <div style={S.center}>Loading…</div>
+        ) : !loadedRef.current ? (
+          <button style={S.primaryBtn} onClick={()=>load()}>Retry loading household</button>
+        ) : tab === "home" ? (
+          <Dashboard transactions={transactions} money={money} hideValues={hideValues} isWide={isWide} budgets={budgets} config={config} accountMap={accountMap} sfBalances={sfBalances} refreshSfBalances={refreshSfBalances} onGoToSettings={goToSimplefinSettings} />
+        ) : tab === "transactions" ? (
+          <Transactions
+            transactions={transactions}
+            money={money}
+            hideValues={hideValues}
+            isWide={isWide}
+            onDelete={deleteTransaction}
+            onUpdate={updateTransaction}
+            onDeleteSelected={deleteSelected}
+            onUpdateMany={updateMany}
+          />
+        ) : tab === "import" ? null : tab === "settings" ? (
+          <SettingsTab hideValues={hideValues}
             transactions={transactions}
             accountMap={accountMap}
             accountAliases={accountAliases}
@@ -2234,7 +2466,7 @@ export default function App() {
             onDeleteCategory={deleteCategory}
             onReorderAccounts={reorderAccounts}
             onReorderCategories={reorderCategories}
-            onRestoreTransactions={restoreTransactions}
+            backupBlocked={dirty || saving || !!saveError || Object.values(settingErrors).some(Boolean)} onRestoreTransactions={restoreTransactions}
             budgets={budgets}
             onSaveBudgets={saveBudgets}
             settingsBadge={sfNewAccountsCount}
@@ -2246,6 +2478,7 @@ export default function App() {
         )}
         </TabErrorBoundary>
       </main>
+      </Navigation.Provider>
 
       <TabBar tab={tab} setTab={goToTab} wide={isWide} settingsBadge={sfNewAccountsCount} />
     </div>
@@ -2289,12 +2522,13 @@ function Login({ onAuthed, notice = "" }) {
     try {
       const res = await fetch("/api/config?googleLogin=1", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAuthHeaders(),
         body: JSON.stringify({ credential: response.credential }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.token) {
-        localStorage.setItem("household_session", data.token);
+      if (res.ok && (data.signedIn || data.token)) {
+        localStorage.setItem("household_session", data.signedIn ? "cookie" : data.token);
+        sessionStorage.removeItem("logoutWarning");
         onAuthed();
       } else {
         setErr(data.error || `Sign-in failed (${res.status})`);
@@ -2442,9 +2676,7 @@ function Header({ hideValues, onToggleHide, onLogout, saving, savedAt, dirty, sa
         <IconButton onClick={onToggleHide} title={hideValues ? "Show values" : "Hide values"}>
           {hideValues ? <EyeOff size={16} /> : <Eye size={16} />}
         </IconButton>
-        <IconButton onClick={onLogout} title="Log out">
-          <LogOut size={16} />
-        </IconButton>
+        {!F.D3 && <IconButton onClick={onLogout} title="Log out"><LogOut size={16} /></IconButton>}
       </div>
     </header>
   );
@@ -2455,6 +2687,7 @@ function IconButton({ children, ...props }) {
     <button
       {...props}
       style={{
+        minHeight:F.D3?44:undefined,minWidth:F.D3?44:undefined,
         background: "transparent",
         border: "none",
         color: "#cbd5e1",
@@ -2809,6 +3042,7 @@ function SingleCategoryFilter({ value, options, setValue, isWide }) {
 // ===========================================================================
 
 function Dashboard({ transactions, money, hideValues, isWide, budgets, config, accountMap, sfBalances, refreshSfBalances, onGoToSettings }) {
+  const {open,go}=React.useContext(Navigation);
   // Default the period to the current month.
   const [year, setYear] = useState(() => todayISO().slice(0, 4));
   const [month, setMonth] = useState(() => todayISO().slice(5, 7));
@@ -3067,6 +3301,14 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
     return `$${(abs / 1000).toFixed(1)}K`;
   };
 
+  if(F.D4 && !transactions.length)return <div style={S.col}>
+    <h2>Start your household ledger</h2>
+    <div style={S.reviewNote}>Sync connected accounts or choose a CSV. Review each entry before saving.</div>
+    <button style={S.primaryBtn} onClick={()=>go("import")}>Import transactions</button>
+    <button style={S.secondaryBtn} onClick={onGoToSettings}>Connected accounts</button>
+  </div>;
+  const drill=cat=>open(cat+" · "+label,periodTxns.filter(t=>t.category===cat &&
+    !isTransfer(cat) && !isIncome(cat) && (cutoffDay===null||t.date.slice(8,10)<=cutoffDay)));
   return (
     <div style={S.col}>
       {/* Hero balance card — shows the SELECTED period */}
@@ -3075,6 +3317,9 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
         <SingleCategoryFilter value={catFilter} options={availableCats} setValue={setCatFilter} isWide={isWide} />
       </div>
 
+      {F.D4 && !periodTxns.length && <div style={S.reviewNote}>No entries in this period.
+        <button style={S.reviewLink} onClick={()=>{setYear("All");setMonth("All");setCatFilter("All");}}>Clear filters</button>
+      </div>}
       <div style={{
         background: "linear-gradient(135deg, rgba(255,255,255,0.07), rgba(255,255,255,0) 45%), linear-gradient(145deg, rgba(22,26,32,0.7) 0%, rgba(27,34,54,0.7) 100%)",
         border: "1px solid rgba(255,255,255,0.08)",
@@ -3093,7 +3338,7 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
         }} />
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
           <div style={{ fontSize: 10, color: "#8b94a3", fontWeight: 600, letterSpacing: 0.8, textTransform: "uppercase" }}>
-            {label}
+            {F.D4?"Net cash flow · ":""}{label}
           </div>
           {monthProgress && (
             <div style={{ fontSize: 11, color: "#636366", whiteSpace: "nowrap" }}>{monthProgress}</div>
@@ -3151,7 +3396,24 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
         </div>
       </div>
 
-      <DailyPaceCard paceData={dashboardPaceData} hideValues={hideValues} fmtK={fmtK} paceView={paceView} setPaceView={setPaceView} />
+      {F.F4 && year!=="All" && month!=="All" && <MonthReview {...{S,month:year+"-"+month,transactions,budgets,config,open,go,hideValues}}
+        headers={buildAuthHeaders} isExpense={t=>!isIncome(t.category)&&!isTransfer(t.category)}/>}
+      <div style={F.D4 && isWide && Object.keys(budgets).length && year!=="All" && month!=="All" ? S.columns : S.col}>
+      <div style={{...S.col,minWidth:0}}><DailyPaceCard paceData={dashboardPaceData} hideValues={hideValues} fmtK={fmtK} paceView={paceView} setPaceView={setPaceView} /></div>
+      <div style={S.col}>
+      {/* Budgets — bullet bars for the selected month (set in Settings) */}
+      {year !== "All" && month !== "All" && (
+        <BudgetsCard drill={drill}
+          budgets={budgets}
+          catExpenses={catExpenses}
+          cutoffDay={cutoffDay}
+          year={year}
+          month={month}
+          money={money}
+          hideValues={hideValues}
+        />
+      )}
+      </div></div>
 
       {/* Category breakdown for the selected period */}
       {year !== "All" && month !== "All" && (
@@ -3188,7 +3450,7 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
                     {/* Name + variation pills, on one line (v1.75.0) */}
                     <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <span style={{ fontSize: 15, color: "#e5e7eb", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {cat}
+                        {F.F3?<button style={{...S.reviewLink,padding:0}} onClick={()=>drill(cat)}>{cat} ›</button>:cat}
                       </span>
                       {/* Both pills are always mounted, labelled, so it's
                           unambiguous which is which. When there's no base to
@@ -3221,18 +3483,7 @@ function Dashboard({ transactions, money, hideValues, isWide, budgets, config, a
 
       <AccountBalancesCard money={money} hideValues={hideValues} accountTypeOverrides={config?.accountTypeOverrides} accountMap={accountMap} sfBalances={sfBalances} refreshSfBalances={refreshSfBalances} onGoToSettings={onGoToSettings} />
 
-      {/* Budgets — bullet bars for the selected month (set in Settings) */}
-      {year !== "All" && month !== "All" && (
-        <BudgetsCard
-          budgets={budgets}
-          catExpenses={catExpenses}
-          cutoffDay={cutoffDay}
-          year={year}
-          month={month}
-          money={money}
-          hideValues={hideValues}
-        />
-      )}
+
     </div>
   );
 }
@@ -3724,7 +3975,7 @@ function DailyHeatmapCard({ scoped, hideValues, isWide }) {
 // white marker = where spend "should" be at the current day of the month
 // (cutoffDay/daysInMonth — full month for past periods). Green on pace,
 // amber when >10 pts ahead of pace, red when over budget.
-function BudgetsCard({ budgets, catExpenses, cutoffDay, year, month, money, hideValues }) {
+function BudgetsCard({ drill, budgets, catExpenses, cutoffDay, year, month, money, hideValues }) {
   const entries = Object.entries(budgets || {}).filter(([, v]) => Number(v) > 0);
   if (entries.length === 0) return null;
   const spentBy = new Map(catExpenses);
@@ -3749,7 +4000,7 @@ function BudgetsCard({ budgets, catExpenses, cutoffDay, year, month, money, hide
           return (
             <div key={cat}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 5, gap: 8 }}>
-                <span style={{ fontSize: 12, color: "#e5e7eb", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{cat}</span>
+                <span style={{ fontSize: 12, color: "#e5e7eb", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{F.F3?<button style={S.reviewLink} onClick={()=>drill(cat)}>{cat} ›</button>:cat}</span>
                 <span style={{ fontSize: 11, color: over ? "#f87171" : "#8b94a3", whiteSpace: "nowrap" }}>
                   {money(spent)} / {money(budget)}
                   {!hideValues && (
@@ -3935,7 +4186,7 @@ function MonthlyBarCard({ byBucket, hideValues, fmtK, fmtKTooltip, fmtBucketLabe
                   dataKey={dataKey}
                   position="top"
                   content={({ x, y, width, value }) =>
-                    hideValues || !value ? null : (
+                    hideValues || !value || (F.D3 && width<40) ? null : (
                       <text x={x + width / 2} y={y - 4} textAnchor="middle" fill="#6b7280" fontSize={10}>
                         {axisFmt(value)}
                       </text>
@@ -4797,6 +5048,7 @@ function YearRangeSlider({ years, fromYear, toYear, onFromYear, onToYear, trackS
 }
 
 function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverrides }) {
+  const {go}=React.useContext(Navigation);
   const years = useMemo(() => availableYears(transactions), [transactions]);
 
   // Year-range filter: default to the most recent year of data on open.
@@ -4911,7 +5163,7 @@ function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverri
   }, [scoped, granularity]);
 
   if (transactions.length === 0) {
-    return <Empty>No data to chart yet.</Empty>;
+    return <Empty>No data to chart yet. {F.D4 && <button style={S.reviewLink} onClick={()=>go("import")}>Import transactions</button>}</Empty>;
   }
 
   // fmtK: format value as $X.XXK, respects hideValues. Values under $1K are
@@ -5053,7 +5305,8 @@ function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverri
         <div style={{ marginLeft: "auto", flexShrink: 0 }}>{granularitySwitch}</div>
       </div>
 
-      {scoped.length === 0 ? <Empty>No data for {rangeLabel}.</Empty> : null}
+      {scoped.length === 0 ? <Empty>No data for {rangeLabel}. {F.D4 && <button style={S.reviewLink} onClick={()=>{setCategoryFilter([]);setFromYear("");setToYear("");}}>Clear filters</button>}</Empty> : null}
+      <div style={F.D4 && isWide?S.columns:S.col}>
 
       <div style={{ ...S.card, padding: 0, overflow: "hidden" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px 0" }}>
@@ -5103,6 +5356,7 @@ function Charts({ transactions, hideValues, config, isWide, onSaveMerchantOverri
         isWide={isWide}
       />
 
+      </div>
       <CategoryStackedBarCard
         scoped={scoped}
         granularity={granularity}
@@ -5418,6 +5672,7 @@ function ExpensesByMerchantCard({ transactions, years, config, hideValues, isWid
   const [year, setYear] = useState("");
   const [category, setCategory] = useState("All");
   const [expanded, setExpanded] = useState(false);
+  const {open}=React.useContext(Navigation);
   const [editingMerchant, setEditingMerchant] = useState(null);
   const closeMerchantEditor = useCallback(() => setEditingMerchant(null), []);
   const effectiveYear = years.includes(year) ? year : years[0] || "";
@@ -5484,7 +5739,7 @@ function ExpensesByMerchantCard({ transactions, years, config, hideValues, isWid
           isWide={isWide}
         />
       </div>
-      <p style={S.merchantHint}>Select a merchant to edit its group.</p>
+      <p style={S.merchantHint}>Select a merchant to edit its group.{F.F3?" Tap its amount to review entries.":""}</p>
       {bars.length === 0 ? (
         <Empty>No merchant expenses for {effectiveCategory === "All" ? "all categories" : effectiveCategory} in {effectiveYear}.</Empty>
       ) : (
@@ -5501,7 +5756,10 @@ function ExpensesByMerchantCard({ transactions, years, config, hideValues, isWid
               <div style={S.merchantTrack}>
                 <div style={S.merchantBar((value / maxBar) * 100)} />
               </div>
-              <span style={S.merchantAmount}>{hideValues ? "•••••" : usd.format(value)}</span>
+              {F.F3 ? <button style={{...S.reviewLink,...S.merchantAmount,padding:0}} aria-label={"View transactions for "+name} onClick={()=>open(name+" · "+effectiveYear,transactions.filter(t=>
+                !isIncome(t.category)&&!isTransfer(t.category)&&t.date.startsWith(effectiveYear+"-")&&(!isCurrentYear||t.date<=asOf)&&
+                (effectiveCategory==="All"||effectiveCategory===t.category)&&merchantForTransaction(t,merchantGroups)===name
+              ))}>{hideValues?"•••••":usd.format(value)} ›</button> : <span style={S.merchantAmount}>{hideValues ? "•••••" : usd.format(value)}</span>}
               <span
                 style={S.merchantYoy(hideValues ? null : yoy)}
                 title={hideValues ? undefined : `${isCurrentYear ? `Through ${asOf.slice(5)} vs` : "Year over year vs"} ${Number(effectiveYear) - 1}${yoy == null ? ": no prior spending" : `: ${yoy > 0 ? "+" : ""}${yoy.toFixed(1)}%`}`}
@@ -5648,7 +5906,7 @@ function triggerDownload(blob, filename) {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
 }
 
 // Maps category name → a stable color from CATEGORY_COLORS palette
@@ -6238,7 +6496,7 @@ function Transactions({ transactions, money, hideValues, isWide, onDelete, onUpd
       </div>
 
       {editing ? (
-        <EditModal
+        <EditModal hideValues={hideValues}
           txn={editing}
           onClose={() => setEditing(null)}
           onSave={(updated) => {
@@ -6810,7 +7068,26 @@ function Field({ label, children, style }) {
 // Edit transaction (modal)
 // ===========================================================================
 
-function EditModal({ txn, onClose, onSave }) {
+function EditModal({ txn, onClose, onSave, hideValues }) {
+  const [reveal,setReveal]=useState(false);
+  useEffect(()=>setReveal(false),[hideValues]);
+  const [returnTo]=useState(()=>document.activeElement);
+  const dialog=useRef(null);
+  useEffect(()=>()=>{if(F.D3)returnTo?.focus?.();},[returnTo]);
+  useEffect(()=>{
+    if(!F.D3)return;
+    const key=e=>{
+      if(e.key==="Escape")onClose();
+      if(e.key!=="Tab")return;
+      const fields=dialog.current?.querySelectorAll("input:not([disabled]),button:not([disabled]),select:not([disabled])");
+      if(!fields?.length)return;
+      const first=fields[0],last=fields[fields.length-1];
+      if(e.shiftKey && document.activeElement===first){e.preventDefault();last.focus();}
+      else if(!e.shiftKey && document.activeElement===last){e.preventDefault();first.focus();}
+    };
+    window.addEventListener("keydown",key);
+    return ()=>window.removeEventListener("keydown",key);
+  },[onClose]);
   const [date, setDate] = useState(txn.date || todayISO());
   const [description, setDescription] = useState(txn.description || "");
   const [amount, setAmount] = useState(String(Number(txn.amount) || 0));
@@ -6859,7 +7136,7 @@ function EditModal({ txn, onClose, onSave }) {
   };
 
   return (
-    <div style={S.modalOverlay} onClick={onClose} role="dialog" aria-modal="true">
+    <div ref={dialog} style={S.modalOverlay} onClick={onClose} role="dialog" aria-label="Edit transaction" aria-modal="true">
       <div style={S.modalCard} onClick={(e) => e.stopPropagation()} aria-label="Edit transaction">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
           <h3 style={{ ...S.sectionTitle, margin: 0 }}>Edit Transaction</h3>
@@ -6886,7 +7163,7 @@ function EditModal({ txn, onClose, onSave }) {
               Source description (audit): <span style={{ color: "#cbd5e1" }}>{txn.providerDescription}</span>
             </div>
           ) : null}
-          <Field label="Amount (USD)">
+          {F.S2 && hideValues && !reveal ? <button type="button" onClick={()=>setReveal(true)} style={S.secondaryBtn}>Reveal amount for this edit</button> : <Field label="Amount (USD)">
             <input
               type="number"
               inputMode="decimal"
@@ -6900,7 +7177,7 @@ function EditModal({ txn, onClose, onSave }) {
               Use a negative value for a reversal — a refund on an expense or a
               cashback/tax clawback on income — to net it out of that category.
             </div>
-          </Field>
+          </Field>}
           <Field label="Category">
             <select value={category} onChange={(e) => setCategory(e.target.value)} style={S.input}>
               {CATEGORIES.map((c) => (
@@ -8004,7 +8281,10 @@ function SuggestedRulesSection({ suggestedFragments, suggestedTokens, suggestedC
 // flow — the restored array goes through PUT /api/transactions, so
 // optimistic concurrency and server-side validation still apply. Restore
 // requires a 2-click confirm (same pattern as ManagedRow's delete).
-function SnapshotsSection({ onRestore }) {
+function SnapshotsSection({ onRestore, transactions, blocked }) {
+  const [health,setHealth]=useState(null);
+  const [retention,setRetention]=useState(retentionDays);
+  const [snapshot,setSnapshot]=useState(null);
   const [snapshots, setSnapshots] = useState(null); // null = not loaded yet
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -8018,6 +8298,8 @@ function SnapshotsSection({ onRestore }) {
       const res = await fetch("/api/snapshots", { headers: buildAuthHeaders() });
       if (!res.ok) throw new Error(`Load failed (${res.status})`);
       const data = await res.json();
+      setHealth(data.health);
+      setRetention(data.retentionDays || retentionDays);
       setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : []);
     } catch (err) {
       setError(err.message || "Failed to load snapshots");
@@ -8053,7 +8335,8 @@ function SnapshotsSection({ onRestore }) {
       if (!Array.isArray(data.transactions) || data.transactions.length === 0) {
         throw new Error("Snapshot is empty — not restoring");
       }
-      onRestore(data.transactions);
+      if(F.C5){setSnapshot(data);return;}
+      if(window.confirm("Replace with "+data.transactions.length+" entries from "+data.savedAt+"?")) await onRestore(data.transactions);
     } catch (err) {
       setError(err.message || "Restore failed");
     } finally {
@@ -8068,11 +8351,17 @@ function SnapshotsSection({ onRestore }) {
         {snapshots && snapshots.length ? <span style={{ fontSize: 11, color: "#8b94a3" }}>{snapshots.length}</span> : null}
       </div>
       <div style={{ fontSize: 11, color: "#8b94a3", marginBottom: 10 }}>
-        Automatic safety copies: the first save of each day stores an
-        immutable snapshot (kept for 30 days). Restoring replaces the current
-        ledger with that day's first state — your current data is still
-        recoverable from today's snapshot.
+        Up to {retention} days. The first successful snapshot each UTC day excludes later edits. Restoring can replace your current transactions.
       </div>
+      {F.E1 && health && <div style={S.reviewNote}>
+        Ledger · {(health.bytes/1048576).toFixed(2)} MiB · Redis {health.memoryPct==null?"usage unavailable":health.memoryPct+"% used"}
+        {health.memoryPct>=80 && <p style={{color:"#fbbf24"}}>Low storage. Export a backup and review capacity.</p>}
+        {snapshots?.length>0 && <div>Latest copy · {snapshots[0]} UTC</div>}
+      </div>}
+      {snapshot && <div style={S.card} key={snapshot.savedAt}>
+        {F.C4 && <p>{new Date(snapshot.savedAt).toLocaleString()} · {snapshot.transactions.length} entries</p>}
+        <ArchivePanel {...{S,transactions,blocked,snapshot}} headers={buildAuthHeaders} download={triggerDownload}/>
+      </div>}
       {loading && <div style={{ fontSize: 12, color: "#8b94a3" }}>Loading…</div>}
       {error && <div style={{ fontSize: 12, color: "#f87171", marginBottom: 8 }}>{error}</div>}
       {snapshots && snapshots.length === 0 && !loading && (
@@ -8107,7 +8396,11 @@ function SnapshotsSection({ onRestore }) {
 
 // Settings editor for the monthly budgets map ({ [category]: number }).
 // Draft is local; "Save budgets" persists only positive numeric values.
-function BudgetsSection({ budgets, expenseCategories, onSave }) {
+function BudgetsSection({ budgets, expenseCategories, onSave, hideValues }) {
+  const [busy,setBusy]=useState(false);
+  const [failed,setFailed]=useState(false);
+  const [reveal,setReveal]=useState(false);
+  useEffect(()=>setReveal(false),[hideValues]);
   const [draft, setDraft] = useState(() => ({ ...(budgets || {}) }));
   const [dirty, setDirty] = useState(false);
   useEffect(() => {
@@ -8118,15 +8411,19 @@ function BudgetsSection({ budgets, expenseCategories, onSave }) {
     setDraft((d) => ({ ...d, [cat]: v }));
     setDirty(true);
   };
-  const handleSave = () => {
+  const handleSave = async () => {
     const clean = {};
     for (const cat of expenseCategories) {
       const n = parseFloat(draft[cat]);
       if (Number.isFinite(n) && n > 0) clean[cat] = n;
     }
-    onSave(clean);
-    setDirty(false);
+    setBusy(true);
+    const ok=await onSave(clean);
+    setBusy(false);
+    setFailed(!ok);
+    if(ok){setDirty(false);setReveal(false);}
   };
+  if(F.S2 && hideValues && !reveal) return <button style={S.secondaryBtn} onClick={()=>setReveal(true)}>Reveal budgets for this edit</button>;
   const count = Object.values(budgets || {}).filter((v) => Number(v) > 0).length;
   return (
     <CollapsibleCard title="Monthly budgets" badge={count}>
@@ -8145,6 +8442,7 @@ function BudgetsSection({ budgets, expenseCategories, onSave }) {
               step="10"
               inputMode="decimal"
               placeholder="—"
+              aria-label={cat+" monthly limit"} disabled={busy}
               value={draft[cat] ?? ""}
               onChange={(e) => setVal(cat, e.target.value)}
               style={{ ...S.input, width: 110, textAlign: "right" }}
@@ -8153,8 +8451,8 @@ function BudgetsSection({ budgets, expenseCategories, onSave }) {
         ))}
       </div>
       {dirty && (
-        <button onClick={handleSave} style={{ ...S.primaryBtn, marginTop: 12 }}>
-          Save budgets
+        <button disabled={busy} onClick={handleSave} style={{ ...S.primaryBtn, marginTop: 12 }}>
+          {busy?"Saving…":failed?"Not saved · Retry":"Save budgets"}
         </button>
       )}
     </CollapsibleCard>
@@ -8194,7 +8492,7 @@ function SettingsRow({ label, value, pill, dot, danger, chevron = true, first, o
 // back always lands on the list again. The section components themselves are
 // unchanged; BareCardContext strips their own CollapsibleCard chrome while
 // they render inside a sub-view.
-function SettingsTab({
+function SettingsTab({ hideValues,
   transactions, accountMap, accountAliases, onSaveAccountAliases,
   dismissedSuggestions, onDismissSuggestion,
   ckCategoryMap, onSaveCkCategoryMap,
@@ -8205,7 +8503,7 @@ function SettingsTab({
   onAddAccount, onRenameAccount, onDeleteAccount,
   onAddCategory, onRenameCategory, onDeleteCategory,
   onReorderAccounts, onReorderCategories,
-  onRestoreTransactions,
+  backupBlocked, onRestoreTransactions,
   budgets, onSaveBudgets,
   settingsBadge = 0, onLogout, initialView = "list",
 }) {
@@ -8425,16 +8723,17 @@ function SettingsTab({
         );
       case "budgets":
         return (
-          <BudgetsSection
+          <BudgetsSection hideValues={hideValues}
             budgets={budgets}
             expenseCategories={config.expenseCategories}
             onSave={onSaveBudgets}
           />
         );
       case "backup":
+        if(F.C5)return <ArchivePanel S={S} headers={buildAuthHeaders} download={triggerDownload} transactions={transactions} blocked={backupBlocked}/>;
         return <DataBackupSection transactions={transactions} onRestore={onRestoreTransactions} />;
       case "snapshots":
-        return <SnapshotsSection onRestore={onRestoreTransactions} />;
+        return <SnapshotsSection transactions={transactions} blocked={backupBlocked} onRestore={onRestoreTransactions} />;
       default:
         return null;
     }
@@ -8513,6 +8812,7 @@ function DataBackupSection({ transactions, onRestore }) {
   }, [importStatus]);
 
   const handleBackup = () => {
+    if(F.S2 && !window.confirm("This file contains full financial values. Store it privately. Continue?"))return;
     const payload = { transactions, exportedAt: new Date().toISOString() };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     triggerDownload(blob, `household-transactions-backup-${todayISO()}.json`);
@@ -8548,7 +8848,7 @@ function DataBackupSection({ transactions, onRestore }) {
         `This replaces all ${transactions.length} transaction${transactions.length === 1 ? "" : "s"} currently loaded.`
       );
       if (!confirmed) return;
-      onRestore(rows);
+      await onRestore(rows);
       setImportStatus({ kind: "ok", text: `Restored ${rows.length} transaction${rows.length === 1 ? "" : "s"}.` });
     } catch (err) {
       setImportStatus({ kind: "error", text: err.message || "Could not read this file." });
@@ -9355,13 +9655,13 @@ function ConfirmCategoryButton({ row, onConfirm }) {
   );
 }
 
-function ImportTransactions({
+function ImportTransactions({ active, savedAt, update, remove,
   onImport, accountMap, config, transactions, ckCategoryMap, categoryDescriptionRules, money, hideValues, onSfSynced,
   // SimpleFin sync preview state — lifted to App level (v1.60.0) so it
   // survives switching tabs instead of resetting every time this component
   // unmounts (Import only renders while its tab is active). See the App()
   // declaration site for the full rationale.
-  method, setMethod, sfRows, setSfRows, sfFromPending, setSfFromPending, selected, setSelected, fileName, setFileName, error, setError, done, setDone,
+  method, setMethod, sfRows, setSfRows, selected, setSelected, fileName, setFileName, error, setError, done, setDone,
 }) {
   // Three methods, in the order they're actually used now: SimpleFin
   // (on-demand/cron pull via api/simplefin-sync.js — the day-to-day path
@@ -9383,7 +9683,6 @@ function ImportTransactions({
   // SimpleFin-only state: rows come back from the endpoint already shaped
   // like a ledger row (see mapSimpleFinRows below), so they feed the same
   // preview/dedup pipeline as csvRows further down instead of a parallel one.
-  // (sfRows/sfFromPending themselves are now props — see above.)
   const [sfLoading, setSfLoading] = useState(false);
   // Phase 2 (daily cron, v1.49.0): the cron fetches on its own and only
   // queues transactions server-side (household:*:simplefin-pending) — it
@@ -9391,6 +9690,11 @@ function ImportTransactions({
   // surface "N pending" and let the user pull them into this same preview
   // pipeline instead of (or in addition to) a manual "Sync now".
   const [sfPendingCount, setSfPendingCount] = useState(0);
+  const [bank,setBank] = useState(null);
+  const [page,setPage] = useState(0);
+  const [uncertainOnly,setUncertainOnly] = useState(false);
+  const [pendingError,setPendingError] = useState(false);
+  const activeRequest=useRef(0);
 
   // "Last sync" status shown above the Sync now button (v1.75.0). Deliberately
   // derived from what the client already knows — the sessionStorage SimpleFin
@@ -9415,28 +9719,33 @@ function ImportTransactions({
       const now = new Date();
       const firstLabel = new Date(now.getFullYear(), now.getMonth(), 1)
         .toLocaleDateString("en-US", { month: "short", day: "numeric" });
-      parts.push(`${sfNewThisMonth} new since ${firstLabel}`);
+      parts.push(`${sfNewThisMonth} in ledger since ${firstLabel}`);
     }
     return parts.length ? parts.join(" · ") : "Ready to sync";
   }, [sfStatus.accounts, sfNewThisMonth]);
 
   const refreshSfPendingCount = async () => {
+    const request=++activeRequest.current;
     try {
       const res = await fetch("/api/simplefin-sync?pending=1", { headers: buildAuthHeaders() });
       const data = await res.json().catch(() => ({}));
+      if(request!==activeRequest.current)return;
+      setPendingError(!res.ok);
       if (res.ok) {
+        setBank(data);
         const mapped = classifySimpleFinRows(data.transactions, accountMap, merchantMemory);
         setSfPendingCount(markDuplicates(mapped, transactions).filter(t => t._dupState !== "certain").length);
       }
     } catch {
-      // best-effort — no pending banner if this fails, "Sync now" still works
+      setPendingError(true);
     }
   };
   useEffect(() => {
-    refreshSfPendingCount();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if(active)refreshSfPendingCount();
+  }, [active,savedAt]);
 
+  const replaceReview = () => !F.D1 || (!sfRows.length && !rawRows.length) ||
+    window.confirm("Replace this preview and discard your selections and edits?");
   const resetAll = () => {
     setRawRows([]);
     setHeaders([]);
@@ -9445,7 +9754,6 @@ function ImportTransactions({
     setError("");
     setDone("");
     setSfRows([]);
-    setSfFromPending(false);
   };
 
   // Merchant-memory classifier (Fase 1 of the categorization-memory work),
@@ -9459,6 +9767,7 @@ function ImportTransactions({
 
   const selectMethod = (m) => {
     if (m === method) return;
+    if (!replaceReview()) return;
     setMethod(m);
     resetAll();
   };
@@ -9479,6 +9788,7 @@ function ImportTransactions({
   }, [rawRows, headers, method]);
 
   const parseFile = (file) => {
+    if (!replaceReview()) return;
     setError("");
     setDone("");
     setRawRows([]);
@@ -9516,10 +9826,14 @@ function ImportTransactions({
     if (file) parseFile(file);
   };
 
+  const csvIds=useMemo(()=>rawRows.map(()=>uid()),[rawRows]);
   const { csvRows, skippedCount } = useMemo(() => {
     if (method === "sf") return { csvRows: sfRows, skippedCount: 0 };
     if (rawRows.length === 0) return { csvRows: [], skippedCount: 0 };
-    const built = rawRows.map((r) => buildRow(r, mapping, profile, accountMap, merchantMemory));
+    const built = rawRows.map((r,i) => {
+      const row=buildRow(r,mapping,profile,accountMap,merchantMemory);
+      return row && F.D1 ? {...row,id:csvIds[i]} : row;
+    });
     let skipped = 0;
     const valid = [];
     for (const row of built) {
@@ -9576,7 +9890,20 @@ function ImportTransactions({
   // just like edits made after import. Reset whenever the parsed/mapped
   // batch changes (same trigger as `selected`/`dupFilter`).
   const [categoryOverrides, setCategoryOverrides] = useState(() => new Map());
+  const reviewRef = useRef({});
   useEffect(() => {
+    const batch = method === "sf" ? sfRows : rawRows;
+    const before = reviewRef.current;
+    const states = new Map(dedupedRows.map(r=>[r.id,r._dupState]));
+    reviewRef.current = {batch,states};
+    if (F.D1 && before.batch===batch) {
+      setSelected(old=>new Set(dedupedRows.filter(r=>before.states.has(r.id) ?
+        old.has(r.id) && (r._dupState!=="certain" || before.states.get(r.id)==="certain") :
+        r._dupState!=="certain").map(r=>r.id)));
+      return;
+    }
+    setUncertainOnly(false);
+    setPage(0);
     setSelected(new Set(dedupedRows.filter((r) => r._dupState !== "certain").map((r) => r.id)));
     setDupFilter(defaultImportDupFilter(method));
     setCategoryOverrides(new Map());
@@ -9658,13 +9985,18 @@ function ImportTransactions({
   // intentionally grouped with New; only certain duplicates belong in Dup.
   const previewRows = useMemo(() => {
     const rows = displayRows
-      .filter((t) => matchesImportDupFilter(t, dupFilter))
+      .filter((t) => uncertainOnly ? t._dupState==="uncertain" : matchesImportDupFilter(t, dupFilter))
       .filter((t) => matchesImportHeaderFilters(t))
       .map((t, i) => ({ t, i }));
     rows.sort((a, b) => (a.t.date < b.t.date ? 1 : a.t.date > b.t.date ? -1 : a.i - b.i));
     return rows.map(({ t }) => t);
-  }, [displayRows, dupFilter, importAcctFilter, importCatFilter, importFrom, importTo, importDateMonths]);
+  }, [displayRows, uncertainOnly, dupFilter, importAcctFilter, importCatFilter, importFrom, importTo, importDateMonths]);
 
+  const pageSize = F.D2 ? 100 : 400;
+  const lastPage = Math.max(0,Math.ceil(previewRows.length/pageSize)-1);
+  const currentPage = Math.min(lastPage,page);
+  const shown = previewRows.slice(currentPage*pageSize,(currentPage+1)*pageSize);
+  useEffect(()=>setPage(0),[dupFilter,uncertainOnly,importAcctFilter,importCatFilter,importDateMonths,importFrom,importTo]);
   const toggleRow = (id) => setSelected((prev) => {
     const next = new Set(prev);
     next.has(id) ? next.delete(id) : next.add(id);
@@ -9705,19 +10037,15 @@ function ImportTransactions({
     // see the comment on its declaration above.
     const toImport = displayRows
       .filter((r) => selected.has(r.id) && matchesImportAccountScope(r))
-      .map(({ _dup, _dupState, _dupScore, _dupReasons, _dupMatch, _dupNearMiss, raw, ...t }) => t);
-    onImport(toImport);
-    setDone(`Imported ${toImport.length} transactions${dupCount ? ` · ${dupCount} duplicate(s) detected` : ""}.`);
-    // These rows came from the server-side pending queue (cron-fetched, not
-    // this session's "Sync now") — now that the user has reviewed and
-    // imported them, clear the queue so the same items don't show up as
-    // "pending" again next time the Import tab loads.
-    if (sfFromPending) {
-      fetch("/api/simplefin-sync?pending=1", { method: "DELETE", headers: buildAuthHeaders() })
-        .then(() => setSfPendingCount(0))
-        .catch(() => { /* best-effort — worst case it shows up again next load */ });
+      .map(({ _dup, _dupState, _dupScore, _dupReasons, _dupMatch, _dupNearMiss, raw, queuedAt, ...t }) => t);
+    const ids = new Set(transactions.map(t => t.id));
+    if (new Set(toImport.map(t => t.id)).size !== toImport.length || toImport.some(t => ids.has(t.id))) {
+      setError("This batch contains duplicate or previously imported IDs. Deselect those entries to continue.");
+      return;
     }
+    onImport(toImport);
     resetAll();
+    setDone(`Added ${toImport.length} to this device. Check save status above.`);
   };
 
   // SimpleFin sync: hits the server endpoint, then runs the returned rows
@@ -9725,10 +10053,10 @@ function ImportTransactions({
   // applies for CSV rows, so they land in the shared preview/dedup pipeline
   // looking exactly like any other imported row.
   const syncSimpleFin = async () => {
+    if (!replaceReview()) return;
     setError("");
     setDone("");
     setSfLoading(true);
-    setSfFromPending(false);
     try {
       const res = await fetch("/api/simplefin-sync", { headers: buildAuthHeaders() });
       const data = await res.json().catch(() => ({}));
@@ -9744,12 +10072,14 @@ function ImportTransactions({
       const mapped = classifySimpleFinRows(data.transactions, accountMap, merchantMemory);
       setSfRows(mapped);
       setFileName("");
-      const warnings = [...(data.errors || []), plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
+      const warnings = [...(data.errors || []), !F.F2 && plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
       if (warnings.length) setError(`Sync warnings: ${warnings.join("; ")}`);
       // Feed this fetch's accountBalances into the shared cache Settings'
       // consolidated SimpleFin accounts table / "new accounts" badge read
       // from, so a manual sync surfaces a brand-new account immediately
       // instead of waiting out the cache's TTL.
+      activeRequest.current++;
+      setBank(data);
       onSfSynced?.(data.accountBalances, data.errors || []);
       setSfStatus((prev) => ({
         at: Date.now(),
@@ -9768,6 +10098,7 @@ function ImportTransactions({
   // account-matching / category-fallback as a manual sync so they land in the
   // shared preview/dedup pipeline looking identical either way.
   const loadSimpleFinPending = async () => {
+    if (!replaceReview()) return;
     setError("");
     setDone("");
     setSfLoading(true);
@@ -9778,11 +10109,11 @@ function ImportTransactions({
         setError(data.error || "Failed to load SimpleFin pending items.");
         return;
       }
-      const warnings = [...(data.errors || []), plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
+      const warnings = [...(data.errors || []), !F.F2 && plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
       if (warnings.length) setError(`Sync warnings: ${warnings.join("; ")}`);
       const mapped = classifySimpleFinRows(data.transactions, accountMap, merchantMemory);
       setSfRows(mapped);
-      setSfFromPending(true);
+      setBank(data);
       setFileName("");
     } catch (err) {
       setError(`Could not reach the pending queue: ${err.message}`);
@@ -9807,7 +10138,7 @@ function ImportTransactions({
             <button
               key={m.id}
               onClick={() => selectMethod(m.id)}
-              style={{ ...S.segmentedBtn(method === m.id), flex: 1, padding: "9px 0", minHeight: 40, fontSize: 14, textAlign: "center", whiteSpace: "nowrap" }}
+              style={{ ...S.segmentedBtn(method === m.id), flex: 1, padding: "9px 0", minHeight: F.D3 ? 44 : 40, fontSize: 14, textAlign: "center", whiteSpace: "nowrap" }}
             >
               {m.title}
             </button>
@@ -9823,10 +10154,12 @@ function ImportTransactions({
       {/* SimpleFin has no file: keep status and its one primary action compact. */}
       {method === "sf" ? (
         <>
+          {pendingError && <button style={S.reviewLink} onClick={refreshSfPendingCount}>Pending list unavailable · Retry</button>}
+          <BankReview {...{S,bank,transactions,money:fmtMoney,update,remove}} />
           <div style={S.sfStatusRow}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 15, fontWeight: 600, color: "#e5e7eb", overflowWrap: "anywhere" }}>
-                  {sfStatus.at ? `Last sync ${relativeSyncLabel(sfStatus.at)}` : "Not synced yet"}
+                  {sfStatus.at ? `${F.F1?"Balances checked":"Last sync"} ${relativeSyncLabel(sfStatus.at)}` : "Not synced yet"}
                 </div>
                 <div style={{ fontSize: 12, color: "#8b94a3", marginTop: 2, overflowWrap: "anywhere" }}>
                   {sfStatusSubtitle}
@@ -9949,7 +10282,7 @@ function ImportTransactions({
               {DUP_FILTERS.map(({ v, l }) => (
                 <button
                   key={v}
-                  onClick={() => setDupFilter(v)}
+                  onClick={() => { setUncertainOnly(false);setDupFilter(v); }}
                   aria-pressed={dupFilter === v}
                   style={S.importStatusFilterBtn(dupFilter === v)}
                 >
@@ -9959,8 +10292,19 @@ function ImportTransactions({
             </div>
 
           </div>
+          {F.D2 && <div style={S.reviewNote}>
+            Account limits imports. Other filters only change this view. {selectedCount-shown.filter(t=>selected.has(t.id)).length} selected outside this page.
+            <div>
+              <button style={S.reviewLink} onClick={()=>setSelected(new Set(shown.map(t=>t.id)))}>Select only visible</button>
+              {dedupedRows.some(t=>t._dupState==="uncertain") && <button style={S.reviewLink} aria-pressed={uncertainOnly} onClick={()=>setUncertainOnly(v=>!v)}>{uncertainOnly?"Show all matches":"Check possible duplicates"}</button>}
+            </div>
+            {lastPage>0 && <div>
+              <button style={S.reviewLink} disabled={!currentPage} onClick={()=>setPage(currentPage-1)}>Previous</button>
+              {currentPage+1} / {lastPage+1}
+              <button style={S.reviewLink} disabled={currentPage===lastPage} onClick={()=>setPage(currentPage+1)}>Next</button>
+            </div>}
+          </div>}
           {(() => {
-            const shown = previewRows.slice(0, 400);
             if (shown.length === 0) {
               return (
                 <div style={S.importEmpty}>
@@ -9969,7 +10313,7 @@ function ImportTransactions({
                 </div>
               );
             }
-            const overflowNotice = previewRows.length > 400 ? (
+            const overflowNotice = !F.D2 && previewRows.length > 400 ? (
               <div style={{ fontSize: 11, color: "#fbbf24", padding: "8px 12px", textAlign: "center" }}>
                 Preview limited to the first 400 of {previewRows.length} rows — rows beyond it are
                 not shown here but are still counted, selected and imported per the totals above.
@@ -10023,7 +10367,7 @@ function ImportTransactions({
                           <React.Fragment key={t.id}>
                             <tr onClick={() => toggleRow(t.id)} style={{ cursor: "pointer", opacity: checked ? 1 : 0.5, background: rowBg }}>
                               <td style={{ ...S.td, textAlign: "center" }}>
-                                <input type="checkbox" checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
+                                <input type="checkbox" aria-label={"Import "+t.description} checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
                               </td>
                               <td style={{ ...S.td, color: "#cbd5e1", whiteSpace: "nowrap" }}>{t.date}</td>
                               <td style={{ ...S.td, color: "#e5e7eb", whiteSpace: "normal", overflowWrap: "anywhere", minWidth: 260 }}>
@@ -10041,7 +10385,7 @@ function ImportTransactions({
                               <td style={S.td} onClick={(e) => e.stopPropagation()}>
                                 <select
                                   value={t.category}
-                                  onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
+                                  aria-label={"Category for "+t.description} onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
                                   style={S.cellSelect}
                                 >
                                   {CATEGORIES.map((c) => (
@@ -10077,7 +10421,7 @@ function ImportTransactions({
                         onClick={() => toggleRow(t.id)}
                         style={{ ...S.txnRow, cursor: "pointer", gap: 10, opacity: checked ? 1 : 0.5, border: certain ? "none" : undefined }}
                       >
-                        <input type="checkbox" checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
+                        <input type="checkbox" aria-label={"Import "+t.description} checked={checked} onChange={() => toggleRow(t.id)} onClick={(e) => e.stopPropagation()} style={S.checkbox} />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ fontSize: 14, color: "#e5e7eb", overflowWrap: "anywhere" }}>
                             {t.description || t.category}
@@ -10089,7 +10433,7 @@ function ImportTransactions({
                             <select
                               value={t.category}
                               onClick={(e) => e.stopPropagation()}
-                              onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
+                              aria-label={"Category for "+t.description} onChange={(e) => setCategoryOverride(t.id, autoCategory, e.target.value)}
                               style={S.importCatSelect}
                             >
                               {CATEGORIES.map((c) => (
@@ -10116,6 +10460,9 @@ function ImportTransactions({
             );
           })()}
           <div style={S.importActionsBar}>
+            {F.D2 && selectedCount>shown.filter(t=>selected.has(t.id)).length && <div style={{...S.reviewNote,background:"#0b0d10",textAlign:"center",padding:6}}>
+              Includes {selectedCount-shown.filter(t=>selected.has(t.id)).length} selected outside this page
+            </div>}
             <button
               onClick={confirm}
               disabled={selectedCount === 0 || missingRequired.length > 0}
@@ -10538,6 +10885,10 @@ const TH_BASE = {
 };
 
 const S = {
+  columns:{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:16},
+  reviewLink: {minHeight:44,background:"transparent",border:0,color:"#60a5fa",fontWeight:600,cursor:"pointer",padding:"10px 8px",fontSize:14},
+  reviewBlock: {padding:"12px 0",borderTop:"1px solid #303641",fontSize:14,lineHeight:1.6,overflowWrap:"anywhere"},
+  reviewNote:{fontSize:13,color:"#a4adbe",lineHeight:1.5},
   merchantCard: { padding: 0, overflow: "hidden" },
   merchantHeader: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px 0", flexWrap: "wrap", gap: 8 },
   merchantTitle: { margin: 0 },
@@ -10912,6 +11263,7 @@ const S = {
   // `select` but sized to sit inline next to the date/account line without
   // breaking the row layout or the sticky import bar below it.
   importCatSelect: {
+    minHeight:F.D3?44:undefined,
     flex: "0 1 auto",
     minWidth: 0,
     maxWidth: 130,
@@ -10935,7 +11287,7 @@ const S = {
   },
   importStatusFilterBtn: (active) => ({
     flex: 1,
-    minHeight: 30,
+    minHeight: F.D3?44:30,
     padding: "4px 10px",
     border: "none",
     borderRadius: 7,
@@ -11002,6 +11354,7 @@ const S = {
     cursor: "pointer",
   },
   linkBtn: {
+    minHeight:F.D3?44:undefined,
     background: "transparent",
     border: "none",
     color: "#0A84FF",
@@ -11516,6 +11869,7 @@ const S = {
   },
   // Toggle pill used in MonthlyBarCard (Income / Expense selector)
   togglePill: (active) => ({
+    minHeight:F.D3?44:undefined,
     background: active ? "rgba(10,132,255,0.75)" : "transparent",
     border: active ? "1px solid #0A84FF" : "1px solid #3a3f4a",
     color: active ? "#fff" : "#8b94a3",
@@ -11540,6 +11894,7 @@ const S = {
     boxShadow: "inset 0 1px 2px rgba(0,0,0,0.2)",
   },
   segmentedBtn: (active) => ({
+    minHeight:F.D3?44:undefined,
     background: active ? "rgba(10,132,255,0.75)" : "transparent",
     border: "none",
     color: active ? "#fff" : "#8b94a3",

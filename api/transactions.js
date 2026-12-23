@@ -1,7 +1,7 @@
 // api/transactions.js
 // GET: { exists, transactions, savedAt, method, email, admin }
 // PUT { transactions, expectedSavedAt?, clientId? }: { ok, savedAt } | 409 { error, savedAt }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey. The auth
 // layer hands back keys shaped like "portfolio:email:<hash>:holdings"; we
@@ -32,6 +32,8 @@
 // automatic safety net against a bad save/restore. SET NX keeps only the
 // day's first state; snapshots are additive and never read by the app.
 
+import {features as F} from '../lib/features.js';
+import {updateQueue, logSync} from '../lib/sync-state.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -43,7 +45,7 @@ import { authenticate } from '../lib/auth.js';
 // completely unsaveable ("OOM command not allowed when used memory >
 // 'maxmemory'"). A week of daily snapshots is still a real safety net and
 // costs a fifth of the memory.
-const SNAPSHOT_RETENTION_DAYS = 7;
+import {retentionDays as SNAPSHOT_RETENTION_DAYS} from '../lib/archive-schema.js';
 const SNAPSHOT_TTL_SECONDS = SNAPSHOT_RETENTION_DAYS * 24 * 60 * 60;
 
 // Lowering the TTL only affects snapshots written from now on — the ones
@@ -70,7 +72,7 @@ async function sweepOldSnapshots(redis, storageKey) {
   try {
     return await redis.del(...oldSnapshotKeys(storageKey));
   } catch (err) {
-    console.error('snapshot sweep failed:', err.message);
+    console.error('snapshot sweep failed:');
     return 0;
   }
 }
@@ -208,10 +210,15 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   const metaKey = `${storageKey}:meta`;
+  const started=Date.now();
+  if (F.E1 && req.method==='PUT') res.once?.('finish',()=>{
+    console.info(JSON.stringify({event:'ledger.save',status:res.statusCode,
+      durationMs:Date.now()-started,bytes:Number(req.headers['content-length'])||0}));
+  });
 
   try {
     if (req.method === 'GET') {
@@ -224,7 +231,7 @@ export default async function handler(req, res) {
         try {
           await redis.set(metaKey, `${savedAt || ''}|`, 'NX');
         } catch (err) {
-          console.error('meta seed failed:', err.message);
+          console.error('meta seed failed:');
         }
       }
       return res.status(200).json({
@@ -232,6 +239,7 @@ export default async function handler(req, res) {
         transactions: transactions || [],
         savedAt,
         method: auth.method,
+        draftScope:auth.draftScope,
         email: auth.email,
         admin: auth.admin,
       });
@@ -320,15 +328,30 @@ export default async function handler(req, res) {
         // weeks. Runs once a day per household, not on every save.
         if (wrote) await sweepOldSnapshots(redis, storageKey);
       } catch (err) {
-        console.error('snapshot write failed:', err.message);
+        console.error('snapshot write failed:');
       }
 
-      return res.status(200).json({ ok: true, savedAt });
+      const queue = storageKey + ':simplefin-pending';
+      let queueWarning = false;
+      if (F.C1) {
+        try { await updateQueue(redis,queue); }
+        catch { queueWarning = true; }
+      }
+      if (F.F1 && Array.isArray(body.importIds)) {
+        const imported = new Set(body.importIds);
+        const counts = new Map();
+        for (const t of transactions) if (imported.has(t.id)) {
+          const name=t.source==='sf'?'SimpleFin':t.source==='plaid'?'Venmo':'CSV';
+          counts.set(name,(counts.get(name)||0)+1);
+        }
+        if(counts.size) await logSync(redis,queue,'Imported',[...counts].map(([name,count])=>({name,count,status:'saved'})));
+      }
+      return res.status(200).json({ ok: true, savedAt, queueWarning });
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('transactions handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('transactions handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

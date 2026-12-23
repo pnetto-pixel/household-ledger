@@ -1,7 +1,7 @@
 // api/config.js
 // GET: { config: { accounts: [...], expenseCategories: [...], incomeCategories: [...] }, savedAt }
 // PUT { config: {...} }: { ok, savedAt }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/budgets.js but with the ":config" suffix.
@@ -12,8 +12,10 @@
 // respeitar o limite de 12 Serverless Functions do plano Vercel Hobby, mesmo
 // padrão usado por api/simplefin-sync.js?pending=1.
 
+import { putSettings } from '../lib/settings.js';
 import { getRedis } from '../lib/redis.js';
-import { authenticate, loginWithGoogle } from '../lib/auth.js';
+import { features as F } from '../lib/features.js';
+import { authenticate, loginWithGoogle, logout, sessionCookie, trustedRequest } from '../lib/auth.js';
 import { sanitizeMerchantOverrides } from '../src/ledger.js';
 
 function configKeyFromAuth(auth) {
@@ -57,7 +59,7 @@ const LIST_KEYS = ['accounts', 'expenseCategories', 'incomeCategories', 'ignored
 const ACCOUNT_TYPE_VALUES = new Set(['checking', 'savings', 'credit', 'other', 'depository']);
 
 // Keep only the known list fields, each a deduped array of non-empty strings.
-function sanitize(config) {
+export function sanitize(config) {
   const out = {};
   for (const key of LIST_KEYS) {
     const arr = config?.[key];
@@ -95,16 +97,28 @@ function sanitize(config) {
 }
 
 export default async function handler(req, res) {
+  if (req.method === 'POST' && !trustedRequest(req)) return res.status(403).json({error:'Request refused'});
+  if (req.method === 'POST' && req.query?.logout === '1') {
+    try {
+      await logout(req);
+      res.setHeader('Set-Cookie',sessionCookie(''));
+      return res.status(200).json({ok:true});
+    } catch { return res.status(503).json({error:'Sign-out not confirmed'}); }
+  }
   if (req.method === 'POST' && req.query?.googleLogin === '1') {
     try {
       const result = await loginWithGoogle(req);
       if (!result.ok) {
         return res.status(result.status).json({ error: result.error });
       }
+      if (F.S3) {
+        res.setHeader('Set-Cookie', sessionCookie(result.token));
+        return res.status(200).json({signedIn:true});
+      }
       return res.status(200).json({ token: result.token, email: result.email });
     } catch (err) {
-      console.error('googleLogin handler error:', err);
-      return res.status(500).json({ error: err.message });
+      console.error('googleLogin handler error:');
+      return res.status(500).json({ error: 'Unable to complete request' });
     }
   }
 
@@ -113,6 +127,7 @@ export default async function handler(req, res) {
     return res.status(auth.status).json({ error: auth.error });
   }
 
+  if (req.method==='GET' && req.query?.active==='1') return res.status(200).json({ok:true});
   const storageKey = configKeyFromAuth(auth);
   if (!storageKey) {
     return res.status(500).json({ error: 'No storage key derived' });
@@ -122,7 +137,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -153,13 +168,15 @@ export default async function handler(req, res) {
       const clean = sanitize(config);
       const savedAt = new Date().toISOString();
       const payload = JSON.stringify({ config: clean, savedAt });
-      await redis.set(storageKey, payload);
+      if (!await putSettings(redis,storageKey,payload,req.body.expectedSavedAt)) {
+        return res.status(409).json({error:'Settings changed on another device'});
+      }
       return res.status(200).json({ ok: true, savedAt, config: clean });
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('config handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('config handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

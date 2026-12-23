@@ -1,13 +1,14 @@
 // api/ck-category-map.js
 // GET: { map: { [ckToken]: "ledger category" }, savedAt }
 // PUT { map: {...} }: { ok, savedAt }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/account-aliases.js / api/account-map.js / api/config.js but with the
 // ":ckcategorymap" suffix.
 // "portfolio:<scope>:<hash>:holdings" -> "household:<scope>:<hash>:ckcategorymap"
 
+import { putSettings } from '../lib/settings.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -20,7 +21,7 @@ function ckCategoryMapKeyFromAuth(auth) {
 
 // Keep only string keys (CK category tokens) mapped to non-empty trimmed
 // string values (ledger category names).
-function sanitize(map) {
+export function sanitize(map) {
   const out = {};
   if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
   for (const [token, dest] of Object.entries(map)) {
@@ -46,7 +47,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -77,13 +78,15 @@ export default async function handler(req, res) {
       const clean = sanitize(map);
       const savedAt = new Date().toISOString();
       const payload = JSON.stringify({ map: clean, savedAt });
-      await redis.set(storageKey, payload);
+      if (!await putSettings(redis,storageKey,payload,req.body.expectedSavedAt)) {
+        return res.status(409).json({error:'Settings changed on another device'});
+      }
       return res.status(200).json({ ok: true, savedAt, map: clean });
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('ck-category-map handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('ck-category-map handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }
