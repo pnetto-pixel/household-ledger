@@ -1,4 +1,5 @@
 import { features as F } from "../lib/features.js";
+import {BankReview} from "./BankReview.jsx";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -633,7 +634,7 @@ async function loadSfBalances({ force = false } = {}) {
     }
   }
   try {
-    const res = await fetch("/api/simplefin-sync", { headers: buildAuthHeaders() });
+    const res = await fetch(F.S4 || F.F1 ? "/api/simplefin-sync?balances=1" : "/api/simplefin-sync", { headers: buildAuthHeaders() });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -862,6 +863,8 @@ function LedgerApp({warning}) {
   }, []); // mount only — boot-time purge of an expired session's password
   const [transactions, setTransactions] = useState([]);
   const [tab, setTab] = useState("home");
+  const [visitedImport, setVisitedImport] = useState(false);
+  useEffect(()=>{if(tab==="import")setVisitedImport(true);},[tab]);
   // Which Settings screen the tab opens on. The Settings tab is a grouped
   // list with sub-views (v1.75.0) whose state lives inside SettingsTab and is
   // reset by TabErrorBoundary's `key={tab}` remount; this lets Home's
@@ -888,6 +891,7 @@ function LedgerApp({warning}) {
   const debounceRef = useRef(null);
   // Pending transactions restored from localStorage by load(), waiting to be
   // scheduled for save once scheduleSave exists (see effect below).
+  const importIds = useRef(new Set());
   const pendingRestoreRef = useRef(null);
   const [dirty, setDirty] = useState(false);
   const [saveError, setSaveError] = useState(null);
@@ -1096,6 +1100,7 @@ function LedgerApp({warning}) {
           headers: buildAuthHeaders(),
           body: JSON.stringify({
             transactions: merged,
+            importIds: [...importIds.current],
             expectedSavedAt: serverSavedAt,
             clientId: CLIENT_ID,
           }),
@@ -1107,6 +1112,7 @@ function LedgerApp({warning}) {
         }
         const j = await putRes.json();
         const at = j.savedAt || new Date().toISOString();
+        merged.forEach(t=>importIds.current.delete(t.id));
         baseTransactionsRef.current = merged;
         savedAtRef.current = at;
         setSavedAt(at);
@@ -1160,6 +1166,7 @@ function LedgerApp({warning}) {
     try {
       const body = JSON.stringify({
         transactions: next,
+        importIds: [...importIds.current],
         expectedSavedAt: savedAtRef.current,
         clientId: CLIENT_ID,
       });
@@ -1234,13 +1241,15 @@ function LedgerApp({warning}) {
       }
       const data = await res.json();
       const at = data.savedAt || new Date().toISOString();
+      next.forEach(t=>importIds.current.delete(t.id));
       baseTransactionsRef.current = next;
       savedAtRef.current = at;
       setSavedAt(at);
       clearPendingSave();
       cancelSaveRetry();
       setSaveError(null);
-      setError("");
+      setError(data.queueWarning ? "Saved. Pending list will be refreshed on the next sync." : "");
+      return true;
     } catch (err) {
       // The write did NOT land — mark the ledger dirty again so the
       // online-retry and pagehide/visibilitychange flush paths pick it up.
@@ -1829,6 +1838,7 @@ function LedgerApp({warning}) {
 
   const addTransactions = useCallback(
     (rows) => {
+      rows.forEach(t=>importIds.current.add(t.id));
       setTransactions((prev) => {
         const next = [...rows, ...prev];
         scheduleSave(next);
@@ -2200,25 +2210,10 @@ function LedgerApp({warning}) {
       {error ? <div style={S.errorBar}>{error}</div> : null}
 
       <main style={S.main}>
-        <TabErrorBoundary key={tab}>
-        {loading ? (
-          <div style={S.center}>Loading…</div>
-        ) : tab === "home" ? (
-          <Dashboard transactions={transactions} money={money} hideValues={hideValues} isWide={isWide} budgets={budgets} config={config} accountMap={accountMap} sfBalances={sfBalances} refreshSfBalances={refreshSfBalances} onGoToSettings={goToSimplefinSettings} />
-        ) : tab === "transactions" ? (
-          <Transactions
-            transactions={transactions}
-            money={money}
-            hideValues={hideValues}
-            isWide={isWide}
-            onDelete={deleteTransaction}
-            onUpdate={updateTransaction}
-            onDeleteSelected={deleteSelected}
-            onUpdateMany={updateMany}
-          />
-        ) : tab === "import" ? (
+        {!loading && (tab==="import" || (F.D1 && visitedImport)) && <div hidden={tab!=="import"}>
+          <TabErrorBoundary>
           <ImportTransactions
-            onImport={addTransactions}
+            active={tab==="import"} savedAt={savedAt} update={updateTransaction} remove={deleteTransaction} onImport={addTransactions}
             accountMap={accountMap}
             config={config}
             transactions={transactions}
@@ -2243,7 +2238,25 @@ function LedgerApp({warning}) {
             done={importDone}
             setDone={setImportDone}
           />
-        ) : tab === "settings" ? (
+          </TabErrorBoundary>
+        </div>}
+        <TabErrorBoundary key={tab}>
+        {loading ? (
+          <div style={S.center}>Loading…</div>
+        ) : tab === "home" ? (
+          <Dashboard transactions={transactions} money={money} hideValues={hideValues} isWide={isWide} budgets={budgets} config={config} accountMap={accountMap} sfBalances={sfBalances} refreshSfBalances={refreshSfBalances} onGoToSettings={goToSimplefinSettings} />
+        ) : tab === "transactions" ? (
+          <Transactions
+            transactions={transactions}
+            money={money}
+            hideValues={hideValues}
+            isWide={isWide}
+            onDelete={deleteTransaction}
+            onUpdate={updateTransaction}
+            onDeleteSelected={deleteSelected}
+            onUpdateMany={updateMany}
+          />
+        ) : tab === "import" ? null : tab === "settings" ? (
           <SettingsTab
             transactions={transactions}
             accountMap={accountMap}
@@ -9392,7 +9405,7 @@ function ConfirmCategoryButton({ row, onConfirm }) {
   );
 }
 
-function ImportTransactions({
+function ImportTransactions({ active, savedAt, update, remove,
   onImport, accountMap, config, transactions, ckCategoryMap, categoryDescriptionRules, money, hideValues, onSfSynced,
   // SimpleFin sync preview state — lifted to App level (v1.60.0) so it
   // survives switching tabs instead of resetting every time this component
@@ -9428,6 +9441,10 @@ function ImportTransactions({
   // surface "N pending" and let the user pull them into this same preview
   // pipeline instead of (or in addition to) a manual "Sync now".
   const [sfPendingCount, setSfPendingCount] = useState(0);
+  const [bank,setBank] = useState(null);
+  const [page,setPage] = useState(0);
+  const [uncertainOnly,setUncertainOnly] = useState(false);
+  const [pendingError,setPendingError] = useState(false);
 
   // "Last sync" status shown above the Sync now button (v1.75.0). Deliberately
   // derived from what the client already knows — the sessionStorage SimpleFin
@@ -9452,7 +9469,7 @@ function ImportTransactions({
       const now = new Date();
       const firstLabel = new Date(now.getFullYear(), now.getMonth(), 1)
         .toLocaleDateString("en-US", { month: "short", day: "numeric" });
-      parts.push(`${sfNewThisMonth} new since ${firstLabel}`);
+      parts.push(`${sfNewThisMonth} in ledger since ${firstLabel}`);
     }
     return parts.length ? parts.join(" · ") : "Ready to sync";
   }, [sfStatus.accounts, sfNewThisMonth]);
@@ -9461,19 +9478,22 @@ function ImportTransactions({
     try {
       const res = await fetch("/api/simplefin-sync?pending=1", { headers: buildAuthHeaders() });
       const data = await res.json().catch(() => ({}));
+      setPendingError(!res.ok);
       if (res.ok) {
+        setBank(data);
         const mapped = classifySimpleFinRows(data.transactions, accountMap, merchantMemory);
         setSfPendingCount(markDuplicates(mapped, transactions).filter(t => t._dupState !== "certain").length);
       }
     } catch {
-      // best-effort — no pending banner if this fails, "Sync now" still works
+      setPendingError(true);
     }
   };
   useEffect(() => {
-    refreshSfPendingCount();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if(active)refreshSfPendingCount();
+  }, [active,savedAt]);
 
+  const replaceReview = () => !F.D1 || (!sfRows.length && !rawRows.length) ||
+    window.confirm("Replace this preview and discard your selections and edits?");
   const resetAll = () => {
     setRawRows([]);
     setHeaders([]);
@@ -9496,6 +9516,7 @@ function ImportTransactions({
 
   const selectMethod = (m) => {
     if (m === method) return;
+    if (!replaceReview()) return;
     setMethod(m);
     resetAll();
   };
@@ -9516,6 +9537,7 @@ function ImportTransactions({
   }, [rawRows, headers, method]);
 
   const parseFile = (file) => {
+    if (!replaceReview()) return;
     setError("");
     setDone("");
     setRawRows([]);
@@ -9553,10 +9575,14 @@ function ImportTransactions({
     if (file) parseFile(file);
   };
 
+  const csvIds=useMemo(()=>rawRows.map(()=>uid()),[rawRows]);
   const { csvRows, skippedCount } = useMemo(() => {
     if (method === "sf") return { csvRows: sfRows, skippedCount: 0 };
     if (rawRows.length === 0) return { csvRows: [], skippedCount: 0 };
-    const built = rawRows.map((r) => buildRow(r, mapping, profile, accountMap, merchantMemory));
+    const built = rawRows.map((r,i) => {
+      const row=buildRow(r,mapping,profile,accountMap,merchantMemory);
+      return row && F.D1 ? {...row,id:csvIds[i]} : row;
+    });
     let skipped = 0;
     const valid = [];
     for (const row of built) {
@@ -9613,7 +9639,20 @@ function ImportTransactions({
   // just like edits made after import. Reset whenever the parsed/mapped
   // batch changes (same trigger as `selected`/`dupFilter`).
   const [categoryOverrides, setCategoryOverrides] = useState(() => new Map());
+  const reviewRef = useRef({});
   useEffect(() => {
+    const batch = method === "sf" ? sfRows : rawRows;
+    const before = reviewRef.current;
+    const states = new Map(dedupedRows.map(r=>[r.id,r._dupState]));
+    reviewRef.current = {batch,states};
+    if (F.D1 && before.batch===batch) {
+      setSelected(old=>new Set(dedupedRows.filter(r=>before.states.has(r.id) ?
+        old.has(r.id) && (r._dupState!=="certain" || before.states.get(r.id)==="certain") :
+        r._dupState!=="certain").map(r=>r.id)));
+      return;
+    }
+    setUncertainOnly(false);
+    setPage(0);
     setSelected(new Set(dedupedRows.filter((r) => r._dupState !== "certain").map((r) => r.id)));
     setDupFilter(defaultImportDupFilter(method));
     setCategoryOverrides(new Map());
@@ -9695,13 +9734,18 @@ function ImportTransactions({
   // intentionally grouped with New; only certain duplicates belong in Dup.
   const previewRows = useMemo(() => {
     const rows = displayRows
-      .filter((t) => matchesImportDupFilter(t, dupFilter))
+      .filter((t) => uncertainOnly ? t._dupState==="uncertain" : matchesImportDupFilter(t, dupFilter))
       .filter((t) => matchesImportHeaderFilters(t))
       .map((t, i) => ({ t, i }));
     rows.sort((a, b) => (a.t.date < b.t.date ? 1 : a.t.date > b.t.date ? -1 : a.i - b.i));
     return rows.map(({ t }) => t);
-  }, [displayRows, dupFilter, importAcctFilter, importCatFilter, importFrom, importTo, importDateMonths]);
+  }, [displayRows, uncertainOnly, dupFilter, importAcctFilter, importCatFilter, importFrom, importTo, importDateMonths]);
 
+  const pageSize = F.D2 ? 100 : 400;
+  const lastPage = Math.max(0,Math.ceil(previewRows.length/pageSize)-1);
+  const currentPage = Math.min(lastPage,page);
+  const shown = previewRows.slice(currentPage*pageSize,(currentPage+1)*pageSize);
+  useEffect(()=>setPage(0),[dupFilter,uncertainOnly,importAcctFilter,importCatFilter,importDateMonths,importFrom,importTo]);
   const toggleRow = (id) => setSelected((prev) => {
     const next = new Set(prev);
     next.has(id) ? next.delete(id) : next.add(id);
@@ -9742,19 +9786,14 @@ function ImportTransactions({
     // see the comment on its declaration above.
     const toImport = displayRows
       .filter((r) => selected.has(r.id) && matchesImportAccountScope(r))
-      .map(({ _dup, _dupState, _dupScore, _dupReasons, _dupMatch, _dupNearMiss, raw, ...t }) => t);
+      .map(({ _dup, _dupState, _dupScore, _dupReasons, _dupMatch, _dupNearMiss, raw, queuedAt, ...t }) => t);
     onImport(toImport);
-    setDone(`Imported ${toImport.length} transactions${dupCount ? ` · ${dupCount} duplicate(s) detected` : ""}.`);
-    // These rows came from the server-side pending queue (cron-fetched, not
-    // this session's "Sync now") — now that the user has reviewed and
-    // imported them, clear the queue so the same items don't show up as
-    // "pending" again next time the Import tab loads.
-    if (sfFromPending) {
+    if (!F.C1 && sfFromPending) {
       fetch("/api/simplefin-sync?pending=1", { method: "DELETE", headers: buildAuthHeaders() })
-        .then(() => setSfPendingCount(0))
-        .catch(() => { /* best-effort — worst case it shows up again next load */ });
+        .then(res=>{if(res.ok)setSfPendingCount(0);}).catch(()=>{});
     }
     resetAll();
+    setDone(`Added ${toImport.length} to this device. Check save status above.`);
   };
 
   // SimpleFin sync: hits the server endpoint, then runs the returned rows
@@ -9762,6 +9801,7 @@ function ImportTransactions({
   // applies for CSV rows, so they land in the shared preview/dedup pipeline
   // looking exactly like any other imported row.
   const syncSimpleFin = async () => {
+    if (!replaceReview()) return;
     setError("");
     setDone("");
     setSfLoading(true);
@@ -9781,12 +9821,13 @@ function ImportTransactions({
       const mapped = classifySimpleFinRows(data.transactions, accountMap, merchantMemory);
       setSfRows(mapped);
       setFileName("");
-      const warnings = [...(data.errors || []), plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
+      const warnings = [...(data.errors || []), !F.F2 && plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
       if (warnings.length) setError(`Sync warnings: ${warnings.join("; ")}`);
       // Feed this fetch's accountBalances into the shared cache Settings'
       // consolidated SimpleFin accounts table / "new accounts" badge read
       // from, so a manual sync surfaces a brand-new account immediately
       // instead of waiting out the cache's TTL.
+      setBank(data);
       onSfSynced?.(data.accountBalances, data.errors || []);
       setSfStatus((prev) => ({
         at: Date.now(),
@@ -9805,6 +9846,7 @@ function ImportTransactions({
   // account-matching / category-fallback as a manual sync so they land in the
   // shared preview/dedup pipeline looking identical either way.
   const loadSimpleFinPending = async () => {
+    if (!replaceReview()) return;
     setError("");
     setDone("");
     setSfLoading(true);
@@ -9815,7 +9857,7 @@ function ImportTransactions({
         setError(data.error || "Failed to load SimpleFin pending items.");
         return;
       }
-      const warnings = [...(data.errors || []), plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
+      const warnings = [...(data.errors || []), !F.F2 && plaidReviewWarning(data.transactions, transactions, data.removedSourceIds)].filter(Boolean);
       if (warnings.length) setError(`Sync warnings: ${warnings.join("; ")}`);
       const mapped = classifySimpleFinRows(data.transactions, accountMap, merchantMemory);
       setSfRows(mapped);
@@ -9860,10 +9902,12 @@ function ImportTransactions({
       {/* SimpleFin has no file: keep status and its one primary action compact. */}
       {method === "sf" ? (
         <>
+          {pendingError && <button style={S.reviewLink} onClick={refreshSfPendingCount}>Pending list unavailable · Retry</button>}
+          <BankReview {...{S,bank,transactions,money:fmtMoney,update,remove}} />
           <div style={S.sfStatusRow}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 15, fontWeight: 600, color: "#e5e7eb", overflowWrap: "anywhere" }}>
-                  {sfStatus.at ? `Last sync ${relativeSyncLabel(sfStatus.at)}` : "Not synced yet"}
+                  {sfStatus.at ? `${F.F1?"Balances checked":"Last sync"} ${relativeSyncLabel(sfStatus.at)}` : "Not synced yet"}
                 </div>
                 <div style={{ fontSize: 12, color: "#8b94a3", marginTop: 2, overflowWrap: "anywhere" }}>
                   {sfStatusSubtitle}
@@ -9986,7 +10030,7 @@ function ImportTransactions({
               {DUP_FILTERS.map(({ v, l }) => (
                 <button
                   key={v}
-                  onClick={() => setDupFilter(v)}
+                  onClick={() => { setUncertainOnly(false);setDupFilter(v); }}
                   aria-pressed={dupFilter === v}
                   style={S.importStatusFilterBtn(dupFilter === v)}
                 >
@@ -9996,8 +10040,19 @@ function ImportTransactions({
             </div>
 
           </div>
+          {F.D2 && <div style={S.reviewNote}>
+            Account limits imports. Other filters only change this view. {selectedCount-shown.filter(t=>selected.has(t.id)).length} selected outside this page.
+            <div>
+              <button style={S.reviewLink} onClick={()=>setSelected(new Set(shown.map(t=>t.id)))}>Select only visible</button>
+              {dedupedRows.some(t=>t._dupState==="uncertain") && <button style={S.reviewLink} aria-pressed={uncertainOnly} onClick={()=>setUncertainOnly(v=>!v)}>{uncertainOnly?"Show all matches":"Check possible duplicates"}</button>}
+            </div>
+            {lastPage>0 && <div>
+              <button style={S.reviewLink} disabled={!currentPage} onClick={()=>setPage(currentPage-1)}>Previous</button>
+              {currentPage+1} / {lastPage+1}
+              <button style={S.reviewLink} disabled={currentPage===lastPage} onClick={()=>setPage(currentPage+1)}>Next</button>
+            </div>}
+          </div>}
           {(() => {
-            const shown = previewRows.slice(0, 400);
             if (shown.length === 0) {
               return (
                 <div style={S.importEmpty}>
@@ -10006,7 +10061,7 @@ function ImportTransactions({
                 </div>
               );
             }
-            const overflowNotice = previewRows.length > 400 ? (
+            const overflowNotice = !F.D2 && previewRows.length > 400 ? (
               <div style={{ fontSize: 11, color: "#fbbf24", padding: "8px 12px", textAlign: "center" }}>
                 Preview limited to the first 400 of {previewRows.length} rows — rows beyond it are
                 not shown here but are still counted, selected and imported per the totals above.
@@ -10575,6 +10630,9 @@ const TH_BASE = {
 };
 
 const S = {
+  reviewLink: {minHeight:44,background:"transparent",border:0,color:"#60a5fa",fontWeight:600,cursor:"pointer",padding:"10px 8px",fontSize:14},
+  reviewBlock: {padding:"12px 0",borderTop:"1px solid #303641",fontSize:14,lineHeight:1.6,overflowWrap:"anywhere"},
+  reviewNote:{fontSize:13,color:"#a4adbe",lineHeight:1.5},
   merchantCard: { padding: 0, overflow: "hidden" },
   merchantHeader: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px 0", flexWrap: "wrap", gap: 8 },
   merchantTitle: { margin: 0 },

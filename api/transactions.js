@@ -32,6 +32,8 @@
 // automatic safety net against a bad save/restore. SET NX keeps only the
 // day's first state; snapshots are additive and never read by the app.
 
+import {features as F} from '../lib/features.js';
+import {updateQueue, logSync} from '../lib/sync-state.js';
 import { getRedis } from '../lib/redis.js';
 import { authenticate } from '../lib/auth.js';
 
@@ -323,7 +325,22 @@ export default async function handler(req, res) {
         console.error('snapshot write failed:', err.message);
       }
 
-      return res.status(200).json({ ok: true, savedAt });
+      const queue = storageKey + ':simplefin-pending';
+      let queueWarning = false;
+      if (F.C1) {
+        try { await updateQueue(redis,queue); }
+        catch { queueWarning = true; }
+      }
+      if (F.F1 && Array.isArray(body.importIds)) {
+        const imported = new Set(body.importIds);
+        const counts = new Map();
+        for (const t of transactions) if (imported.has(t.id)) {
+          const name=t.source==='sf'?'SimpleFin':t.source==='plaid'?'Venmo':'CSV';
+          counts.set(name,(counts.get(name)||0)+1);
+        }
+        if(counts.size) await logSync(redis,queue,'Imported',[...counts].map(([name,count])=>({name,count,status:'saved'})));
+      }
+      return res.status(200).json({ ok: true, savedAt, queueWarning });
     }
 
     return res.status(405).json({ error: 'Method not allowed' });

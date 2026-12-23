@@ -25,6 +25,8 @@
 // instead of a separate api/simplefin-pending.js file to stay under
 // Vercel Hobby's 12-Serverless-Function-per-deployment limit.
 
+import { features as F } from '../lib/features.js';
+import { bankRow, logSync, recentSyncs } from '../lib/sync-state.js';
 import { authenticate } from '../lib/auth.js';
 import { fetchBankTransactions } from '../lib/bank-sync.js';
 import { getRedis } from '../lib/redis.js';
@@ -86,7 +88,8 @@ async function handlePending(req, res, auth) {
       const ignoredPatterns = await loadIgnoredPatterns(auth, redis);
       const plaid = await readPlaidSnapshot(redis, pendingKey.replace(/:simplefin-pending$/, ''), ignoredPatterns);
       return res.status(200).json({
-        transactions: [...(Array.isArray(parsed.transactions) ? parsed.transactions.filter(t => t.source !== 'plaid') : []), ...plaid.transactions],
+        history: await recentSyncs(redis,pendingKey),
+        transactions: [...(Array.isArray(parsed.transactions) ? parsed.transactions.filter(t => t.source !== 'plaid') : []), ...plaid.transactions].map(bankRow),
         lastFetchAt: parsed.lastFetchAt || plaid.lastFetchAt,
         errors: plaid.errors,
         removedSourceIds: plaid.removedSourceIds,
@@ -96,7 +99,7 @@ async function handlePending(req, res, auth) {
     }
   }
 
-  if (req.method === 'DELETE') {
+  if (req.method === 'DELETE' && !F.C1) {
     try {
       await redis.del(pendingKey);
       return res.status(200).json({ ok: true });
@@ -131,12 +134,15 @@ export default async function handler(req, res) {
 
   const ignoredPatterns = await loadIgnoredPatterns(auth, redis);
   const result = await fetchBankTransactions(redis, pendingKeyFromAuth(auth).replace(/:simplefin-pending$/, ''), ignoredPatterns);
+  const balancesOnly = req.query?.balances === '1';
+  await logSync(redis,pendingKeyFromAuth(auth),balancesOnly ? 'Balances' : 'Manual',result.providers);
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error });
   }
 
   return res.status(200).json({
-    transactions: result.transactions,
+    history: await recentSyncs(redis,pendingKeyFromAuth(auth)),
+    transactions: F.S4 && balancesOnly ? undefined : result.transactions.map(bankRow),
     accountCount: result.accountCount,
     errors: result.errors,
     removedSourceIds: result.removedSourceIds,
@@ -144,7 +150,7 @@ export default async function handler(req, res) {
     // only present on a live fetch; the ?pending=1 queue above is
     // transaction-only (it's an append-only cron queue, holdings is a
     // point-in-time snapshot so it wouldn't make sense to stack there).
-    holdings: result.holdings,
+    holdings: F.S4 ? undefined : result.holdings,
     // Per-account balance snapshot (lib/simplefin.js), same live-fetch-only
     // scope as holdings — feeds the Home tab's Account Balances card.
     accountBalances: result.accountBalances,
