@@ -1,7 +1,7 @@
 // api/ck-category-map.js
 // GET: { map: { [ckToken]: "ledger category" }, savedAt }
 // PUT { map: {...} }: { ok, savedAt }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/account-aliases.js / api/account-map.js / api/config.js but with the
@@ -47,7 +47,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -86,7 +86,7 @@ export default async function handler(req, res) {
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('ck-category-map handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('ck-category-map handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

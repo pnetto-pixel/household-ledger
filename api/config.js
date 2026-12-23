@@ -1,7 +1,7 @@
 // api/config.js
 // GET: { config: { accounts: [...], expenseCategories: [...], incomeCategories: [...] }, savedAt }
 // PUT { config: {...} }: { ok, savedAt }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/budgets.js but with the ":config" suffix.
@@ -117,8 +117,8 @@ export default async function handler(req, res) {
       }
       return res.status(200).json({ token: result.token, email: result.email });
     } catch (err) {
-      console.error('googleLogin handler error:', err);
-      return res.status(500).json({ error: err.message });
+      console.error('googleLogin handler error:');
+      return res.status(500).json({ error: 'Unable to complete request' });
     }
   }
 
@@ -136,7 +136,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -175,7 +175,7 @@ export default async function handler(req, res) {
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('config handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('config handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

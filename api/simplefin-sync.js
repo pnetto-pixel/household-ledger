@@ -78,7 +78,7 @@ async function handlePending(req, res, auth) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   if (req.method === 'GET') {
@@ -95,7 +95,7 @@ async function handlePending(req, res, auth) {
         removedSourceIds: plaid.removedSourceIds,
       });
     } catch (err) {
-      return res.status(500).json({ error: err.message });
+      return res.status(500).json({ error: 'Unable to complete request' });
     }
   }
 
@@ -104,7 +104,7 @@ async function handlePending(req, res, auth) {
       await redis.del(pendingKey);
       return res.status(200).json({ ok: true });
     } catch (err) {
-      return res.status(500).json({ error: err.message });
+      return res.status(500).json({ error: 'Unable to complete request' });
     }
   }
 
@@ -129,7 +129,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   const ignoredPatterns = await loadIgnoredPatterns(auth, redis);

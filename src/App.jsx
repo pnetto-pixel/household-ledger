@@ -1044,11 +1044,11 @@ function LedgerApp({warning}) {
       const data = await res.json();
       const serverTxns = Array.isArray(data.transactions) ? data.transactions : [];
       const serverSavedAt = data.savedAt || null;
+      if(silent && (dirtyRef.current || saveInFlightRef.current))return;
       baseTransactionsRef.current = serverTxns;
 
       // Restore a pending save from a previous session (offline close /
       // failed save), but only if the server hasn't moved since it was based.
-      if(silent && (dirtyRef.current || saveInFlightRef.current))return;
       if (F.C3) {
         const prefix=PENDING_SAVE_KEY+":"+(data.draftScope||"local")+":";
         scope.current=prefix+CLIENT_ID;
@@ -2327,7 +2327,7 @@ function LedgerApp({warning}) {
           isWide={isWide} onDelete={deleteTransaction} onUpdate={updateTransaction} onDeleteSelected={deleteSelected} onUpdateMany={updateMany}/>
       </main>}
       <main ref={mainRef} hidden={!!detail} style={S.main}>
-        {!loading && (tab==="import" || (F.D1 && visitedImport)) && <div hidden={tab!=="import"}>
+        {!loading && loadedRef.current && (tab==="import" || (F.D1 && visitedImport)) && <div hidden={tab!=="import"}>
           <TabErrorBoundary>
           <ImportTransactions
             active={tab==="import"} savedAt={savedAt} update={updateTransaction} remove={deleteTransaction} onImport={addTransactions}
@@ -2360,6 +2360,8 @@ function LedgerApp({warning}) {
         <TabErrorBoundary key={tab}>
         {loading ? (
           <div style={S.center}>Loading…</div>
+        ) : !loadedRef.current ? (
+          <button style={S.primaryBtn} onClick={()=>load()}>Retry loading household</button>
         ) : tab === "home" ? (
           <Dashboard transactions={transactions} money={money} hideValues={hideValues} isWide={isWide} budgets={budgets} config={config} accountMap={accountMap} sfBalances={sfBalances} refreshSfBalances={refreshSfBalances} onGoToSettings={goToSimplefinSettings} />
         ) : tab === "transactions" ? (
@@ -8204,6 +8206,7 @@ function SuggestedRulesSection({ suggestedFragments, suggestedTokens, suggestedC
 // optimistic concurrency and server-side validation still apply. Restore
 // requires a 2-click confirm (same pattern as ManagedRow's delete).
 function SnapshotsSection({ onRestore, transactions, blocked }) {
+  const [health,setHealth]=useState(null);
   const [retention,setRetention]=useState(retentionDays);
   const [snapshot,setSnapshot]=useState(null);
   const [snapshots, setSnapshots] = useState(null); // null = not loaded yet
@@ -8219,6 +8222,7 @@ function SnapshotsSection({ onRestore, transactions, blocked }) {
       const res = await fetch("/api/snapshots", { headers: buildAuthHeaders() });
       if (!res.ok) throw new Error(`Load failed (${res.status})`);
       const data = await res.json();
+      setHealth(data.health);
       setRetention(data.retentionDays || retentionDays);
       setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : []);
     } catch (err) {
@@ -8273,6 +8277,11 @@ function SnapshotsSection({ onRestore, transactions, blocked }) {
       <div style={{ fontSize: 11, color: "#8b94a3", marginBottom: 10 }}>
         Up to {retention} days. The first successful snapshot each UTC day excludes later edits. Restoring can replace your current transactions.
       </div>
+      {F.E1 && health && <div style={S.reviewNote}>
+        Ledger · {(health.bytes/1048576).toFixed(2)} MiB · Redis {health.memoryPct==null?"usage unavailable":health.memoryPct+"% used"}
+        {health.memoryPct>=80 && <p style={{color:"#fbbf24"}}>Low storage. Export a backup and review capacity.</p>}
+        {snapshots?.length>0 && <div>Latest copy · {snapshots[0]} UTC</div>}
+      </div>}
       {snapshot && <div style={S.card} key={snapshot.savedAt}>
         {F.C4 && <p>{new Date(snapshot.savedAt).toLocaleString()} · {snapshot.transactions.length} entries</p>}
         <ArchivePanel {...{S,transactions,blocked,snapshot}} headers={buildAuthHeaders} download={triggerDownload}/>

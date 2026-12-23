@@ -1,6 +1,6 @@
 // api/apple-daily-cash-rule.js
 // GET/PUT: { providerPattern, keywords: string[], destinationCategory, savedAt }
-// Auth required (x-app-password).
+// Authenticated household session required.
 //
 // Storage: derives a household-scoped key from auth.storageKey, same pattern
 // as api/ck-category-map.js but with the ":appledailycashrule" suffix.
@@ -48,7 +48,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -87,7 +87,7 @@ export default async function handler(req, res) {
 
     return res.status(405).json({ error: 'Method not allowed' });
   } catch (err) {
-    console.error('apple-daily-cash-rule handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('apple-daily-cash-rule handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }

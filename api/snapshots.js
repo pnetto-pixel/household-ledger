@@ -1,12 +1,12 @@
 // api/snapshots.js
 // GET:            { snapshots: [ "YYYY-MM-DD", ... ] }   (newest first)
 // GET ?date=...:  { date, transactions, savedAt, count }
-// Auth required (x-app-password). Read-only — restoring goes through the
+// Authenticated household session required. Read-only — restoring goes through the
 // normal client restore flow (PUT /api/transactions), so optimistic
 // concurrency and server-side validation still apply.
 //
 // Snapshots are written by api/transactions.js on the first successful PUT
-// of each UTC day under "<transactionsKey>:snapshot:YYYY-MM-DD" (TTL 30d).
+// of each UTC day under "<transactionsKey>:snapshot:YYYY-MM-DD" (TTL 7d).
 // This endpoint only lists/reads them for the Settings UI.
 
 import {features as F} from '../lib/features.js';
@@ -37,7 +37,7 @@ export default async function handler(req, res) {
   try {
     redis = getRedis();
   } catch (err) {
-    return res.status(503).json({ error: `Storage unavailable: ${err.message}` });
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
 
   try {
@@ -72,16 +72,22 @@ export default async function handler(req, res) {
       });
     }
 
-    // List available snapshot dates. TTL caps this at ~30 keys per user, so
-    // KEYS on the exact prefix is fine here.
-    const keys = await redis.keys(`${baseKey}:snapshot:*`);
-    const snapshots = keys
-      .map((k) => k.slice(k.lastIndexOf(':') + 1))
-      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
-      .sort((a, b) => (a < b ? 1 : -1));
-    return res.status(200).json({ snapshots, retentionDays });
+    const dates=Array.from({length:retentionDays+1},(_,i)=>new Date(Date.now()-i*86400000).toISOString().slice(0,10));
+    const pipeline=redis.pipeline();
+    dates.forEach(day=>pipeline.exists(baseKey+':snapshot:'+day));
+    const found=await pipeline.exec();
+    if(found.some(([err])=>err))throw Error('Cannot list snapshots');
+    const snapshots=dates.filter((_,i)=>found[i][1]);
+    let health;
+    if(F.E1){
+      const info=await redis.info('memory').catch(()=>'');
+      const used=Number(info.match(/^used_memory:(\d+)/m)?.[1]);
+      const max=Number(info.match(/^maxmemory:(\d+)/m)?.[1]);
+      health={bytes:await redis.strlen(baseKey),memoryPct:max?Math.round(100*used/max):null};
+    }
+    return res.status(200).json({ snapshots, retentionDays, health });
   } catch (err) {
-    console.error('snapshots handler error:', err);
-    return res.status(500).json({ error: err.message });
+    console.error('snapshots handler error:');
+    return res.status(500).json({ error: 'Unable to complete request' });
   }
 }
